@@ -1,0 +1,14 @@
+[Unit]
+Description=J.A.R.V.I.S. Voice Bridge (Gemini Live + Antigravity)
+After=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/home/andy/.gemini/antigravity-cli/scratch/jarvis-voice/backend
+EnvironmentFile=-/home/andy/.gemini/jarvis_voice.env
+ExecStart=/home/andy/.gemini/antigravity-cli/scratch/jarvis-voice/backend/.venv/bin/uvicorn jarvis_voice.server:app --host 0.0.0.0 --port 8765
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=default.target

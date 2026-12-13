@@ -1,0 +1,244 @@
+<!DOCTYPE html>
+<html lang="de">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>J.A.R.V.I.S. Voice HUD</title>
+  <style>
+    :root {
+      --bg: #050a14;
+      --panel: #0b1426;
+      --border: #163056;
+      --cyan: #22d3ee;
+      --amber: #f59e0b;
+      --red: #ef4444;
+      --green: #10b981;
+      --text: #e2e8f0;
+      --muted: #7b93b8;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0; font-family: system-ui, -apple-system, Segoe UI, Roboto, sans-serif;
+      background: radial-gradient(circle at 25% 25%, #0d1d38, var(--bg) 70%);
+      color: var(--text); min-height: 100vh; display: flex; flex-direction: column;
+    }
+    header {
+      display: flex; align-items: center; justify-content: space-between;
+      padding: 14px 20px; border-bottom: 1px solid var(--border); background: rgba(5,10,20,0.8);
+    }
+    .brand { font-weight: 700; letter-spacing: 0.25em; color: var(--cyan); font-size: 1.05rem; }
+    .budget-pill {
+      font-size: 0.82rem; padding: 6px 12px; border-radius: 999px;
+      border: 1px solid var(--border); background: var(--panel); color: var(--cyan);
+    }
+    .budget-pill.warn { color: var(--amber); border-color: var(--amber); }
+    .budget-pill.capped { color: var(--red); border-color: var(--red); }
+    main {
+      flex: 1; display: grid; grid-template-columns: 360px 1fr; gap: 16px; padding: 16px;
+    }
+    @media (max-width: 820px) { main { grid-template-columns: 1fr; } }
+    .card {
+      background: rgba(11, 20, 38, 0.88); border: 1px solid var(--border);
+      border-radius: 16px; padding: 18px; display: flex; flex-direction: column; gap: 14px;
+    }
+    .orb-wrap {
+      display: flex; flex-direction: column; align-items: center; justify-content: center;
+      padding: 24px 0; gap: 16px;
+    }
+    .orb {
+      width: 170px; height: 170px; border-radius: 50%; border: 3px solid var(--cyan);
+      box-shadow: 0 0 36px rgba(34, 211, 238, 0.35), inset 0 0 28px rgba(34, 211, 238, 0.25);
+      display: flex; align-items: center; justify-content: center; cursor: pointer;
+      transition: transform 0.2s, border-color 0.25s, box-shadow 0.25s;
+      background: radial-gradient(circle, rgba(34,211,238,0.25) 0%, rgba(5,10,20,0.95) 68%);
+      font-weight: 600; letter-spacing: 0.14em; font-size: 0.85rem; color: var(--cyan);
+    }
+    .orb.listening { border-color: var(--green); box-shadow: 0 0 46px rgba(16,185,129,0.55); }
+    .orb.speaking { border-color: var(--cyan); transform: scale(1.06); }
+    .orb.building { border-color: var(--amber); box-shadow: 0 0 46px rgba(245,158,11,0.5); }
+    .row { display: flex; gap: 8px; flex-wrap: wrap; }
+    input, button {
+      border-radius: 10px; border: 1px solid var(--border); background: #071021;
+      color: var(--text); padding: 10px 12px; font-size: 0.92rem;
+    }
+    input { flex: 1; }
+    button { cursor: pointer; font-weight: 600; }
+    button.primary { background: #0e3a53; border-color: var(--cyan); color: #e0f9ff; }
+    button.danger { background: #451219; border-color: var(--red); color: #fee2e2; }
+    .log {
+      flex: 1; overflow-y: auto; max-height: 68vh; display: flex; flex-direction: column; gap: 10px;
+    }
+    .entry {
+      padding: 10px 12px; border-radius: 10px; background: #071122; border-left: 3px solid var(--cyan);
+      white-space: pre-wrap; word-break: break-word; font-size: 0.9rem;
+    }
+    .entry.user { border-left-color: var(--green); }
+    .entry.tool { border-left-color: var(--amber); font-family: ui-monospace, monospace; font-size: 0.82rem; }
+    .entry.error { border-left-color: var(--red); }
+    .meta { font-size: 0.75rem; color: var(--muted); margin-bottom: 4px; text-transform: uppercase; }
+    .approval {
+      border: 1px solid var(--amber); background: rgba(245,158,11,0.12); padding: 12px; border-radius: 12px;
+    }
+  </style>
+</head>
+<body>
+  <header>
+    <div class="brand">J.A.R.V.I.S. // HUD</div>
+    <div id="budgetPill" class="budget-pill">Budget: --</div>
+  </header>
+  <main>
+    <section class="card">
+      <div class="row">
+        <input id="tokenInput" type="password" placeholder="Bridge Token" />
+        <button id="connectBtn" class="primary">Verbinden</button>
+      </div>
+      <div class="orb-wrap">
+        <div id="orb" class="orb">STANDBY</div>
+        <div id="statusDetail" style="color:var(--muted);font-size:0.86rem;text-align:center;">
+          Tippe auf den Arc-Reactor für Gemini Live
+        </div>
+      </div>
+      <div class="row">
+        <input id="promptInput" type="text" placeholder="Direkt an Werkbank (0-€-Modus)..." />
+        <button id="sendBtn" class="primary">Senden</button>
+      </div>
+      <div class="row">
+        <button id="newConvBtn">Neue Session</button>
+        <button id="stopBtn" class="danger">Live Stop</button>
+      </div>
+      <div id="approvalSlot"></div>
+    </section>
+    <section class="card">
+      <div style="font-size:0.8rem;letter-spacing:0.15em;color:var(--muted);">WERKBANK & TRANSKRIPT</div>
+      <div id="log" class="log"></div>
+    </section>
+  </main>
+<script>
+let ws = null;
+let liveActive = false;
+let audioCtx = null;
+let micStream = null;
+let processor = null;
+let nextPlayTime = 0;
+
+const tokenInput = document.getElementById('tokenInput');
+tokenInput.value = localStorage.getItem('jarvis_token') || '';
+const orb = document.getElementById('orb');
+const statusDetail = document.getElementById('statusDetail');
+const logEl = document.getElementById('log');
+const budgetPill = document.getElementById('budgetPill');
+const approvalSlot = document.getElementById('approvalSlot');
+
+function addLog(kind, title, text) {
+  const div = document.createElement('div');
+  div.className = 'entry ' + kind;
+  div.innerHTML = `<div class="meta">${title}</div><div></div>`;
+  div.lastChild.textContent = text;
+  logEl.appendChild(div);
+  logEl.scrollTop = logEl.scrollHeight;
+}
+
+function connect() {
+  const token = tokenInput.value.trim();
+  if (!token) return alert('Bitte Bridge Token eingeben');
+  localStorage.setItem('jarvis_token', token);
+  const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
+  ws = new WebSocket(`${proto}//${location.host}/ws?token=${encodeURIComponent(token)}`);
+  ws.binaryType = 'arraybuffer';
+  ws.onopen = () => addLog('tool', 'SYSTEM', 'Mit J.A.R.V.I.S. Voice-Bridge verbunden');
+  ws.onclose = () => { stopAudio(); orb.textContent = 'OFFLINE'; orb.className = 'orb'; };
+  ws.onmessage = (ev) => {
+    if (ev.data instanceof ArrayBuffer) {
+      playPcm24k(ev.data);
+      return;
+    }
+    const msg = JSON.parse(ev.data);
+    if (msg.type === 'budget_update') {
+      const modeTag = msg.free_tier_mode ? 'Free' : 'Paid';
+      budgetPill.textContent = `${modeTag} | $${msg.spent_usd.toFixed(2)} / $${msg.limit_usd.toFixed(2)} (${msg.pct}%)`;
+      budgetPill.className = 'budget-pill' + (msg.capped ? ' capped' : msg.warn ? ' warn' : '');
+    } else if (msg.type === 'status') {
+      orb.textContent = msg.state.toUpperCase();
+      orb.className = 'orb ' + msg.state;
+      statusDetail.textContent = msg.detail || msg.model || msg.state;
+    } else if (msg.type === 'transcript') {
+      addLog(msg.role === 'user' ? 'user' : 'assistant', msg.role.toUpperCase(), msg.text);
+    } else if (msg.type === 'workbench_event') {
+      addLog(msg.kind === 'error' ? 'error' : 'tool', `WERKBANK · ${msg.title}`, msg.detail);
+    } else if (msg.type === 'audio_interrupt') {
+      nextPlayTime = 0;
+    } else if (msg.type === 'fallback_speech') {
+      if ('speechSynthesis' in window) {
+        const u = new SpeechSynthesisUtterance(msg.text);
+        u.lang = 'de-DE';
+        speechSynthesis.speak(u);
+      }
+    } else if (msg.type === 'approval_request') {
+      approvalSlot.innerHTML = '';
+      const box = document.createElement('div');
+      box.className = 'approval';
+      box.innerHTML = `<strong>Freigabe nötig:</strong> ${msg.reason}<div style="margin:6px 0;font-size:0.85rem;">${msg.action}</div>`;
+      const ok = document.createElement('button'); ok.className = 'primary'; ok.textContent = 'Freigeben';
+      const no = document.createElement('button'); no.className = 'danger'; no.textContent = 'Abbrechen'; no.style.marginLeft = '8px';
+      ok.onclick = () => { ws.send(JSON.stringify({type:'approval_response', approval_id: msg.approval_id, approved: true})); approvalSlot.innerHTML=''; };
+      no.onclick = () => { ws.send(JSON.stringify({type:'approval_response', approval_id: msg.approval_id, approved: false})); approvalSlot.innerHTML=''; };
+      box.appendChild(ok); box.appendChild(no);
+      approvalSlot.appendChild(box);
+    }
+  };
+}
+
+function playPcm24k(arrayBuffer) {
+  if (!audioCtx) audioCtx = new AudioContext({ sampleRate: 24000 });
+  const int16 = new Int16Array(arrayBuffer);
+  const float32 = new Float32Array(int16.length);
+  for (let i = 0; i < int16.length; i++) float32[i] = int16[i] / 32768;
+  const buf = audioCtx.createBuffer(1, float32.length, 24000);
+  buf.copyToChannel(float32, 0);
+  const src = audioCtx.createBufferSource();
+  src.buffer = buf;
+  src.connect(audioCtx.destination);
+  const now = audioCtx.currentTime;
+  if (nextPlayTime < now) nextPlayTime = now;
+  src.start(nextPlayTime);
+  nextPlayTime += buf.duration;
+}
+
+async function startLive() {
+  if (!ws || ws.readyState !== 1) return alert('Erst verbinden!');
+  ws.send(JSON.stringify({ type: 'start_live', mode: 'live' }));
+  micStream = await navigator.mediaDevices.getUserMedia({ audio: { sampleRate: 16000, channelCount: 1, echoCancellation: true, noiseSuppression: true } });
+  const micCtx = new AudioContext({ sampleRate: 16000 });
+  const src = micCtx.createMediaStreamSource(micStream);
+  processor = micCtx.createScriptProcessor(2048, 1, 1);
+  processor.onaudioprocess = (e) => {
+    if (!liveActive || !ws || ws.readyState !== 1) return;
+    const f32 = e.inputBuffer.getChannelData(0);
+    const i16 = new Int16Array(f32.length);
+    for (let i = 0; i < f32.length; i++) i16[i] = Math.max(-32768, Math.min(32767, f32[i] * 32767));
+    ws.send(i16.buffer);
+  };
+  src.connect(processor);
+  processor.connect(micCtx.destination);
+  liveActive = true;
+}
+
+function stopAudio() {
+  liveActive = false;
+  if (processor) { processor.disconnect(); processor = null; }
+  if (micStream) { micStream.getTracks().forEach(t => t.stop()); micStream = null; }
+}
+
+document.getElementById('connectBtn').onclick = connect;
+orb.onclick = () => liveActive ? (stopAudio(), ws && ws.send(JSON.stringify({type:'stop_live'}))) : startLive();
+document.getElementById('stopBtn').onclick = () => { stopAudio(); if (ws && ws.readyState === 1) ws.send(JSON.stringify({type:'stop_live'})); };
+document.getElementById('newConvBtn').onclick = () => { if (ws && ws.readyState === 1) ws.send(JSON.stringify({type:'new_conversation'})); };
+document.getElementById('sendBtn').onclick = () => {
+  const el = document.getElementById('promptInput');
+  if (!el.value.trim() || !ws || ws.readyState !== 1) return;
+  ws.send(JSON.stringify({ type: 'text_prompt', text: el.value.trim() }));
+  el.value = '';
+};
+</script>
+</body>
+</html>

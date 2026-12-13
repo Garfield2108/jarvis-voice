@@ -1,0 +1,269 @@
+"""FastAPI WebSocket & HUD server for J.A.R.V.I.S. Voice Bridge."""
+
+from __future__ import annotations
+
+import asyncio
+import hmac
+import json
+import logging
+from pathlib import Path
+from typing import Optional
+
+from fastapi import Depends, FastAPI, Header, HTTPException, Query, WebSocket, WebSocketDisconnect
+from fastapi.responses import HTMLResponse
+
+from . import __version__
+from .agy_bridge import AgyBridge
+from .budget_guard import BudgetGuard
+from .config import Settings, load_settings
+from .gemini_live import GeminiLiveSession
+from .protocol import (
+    ApprovalRequestEvent,
+    ClientControlMessage,
+    FallbackSpeechEvent,
+    PongEvent,
+    StatusEvent,
+    TranscriptEvent,
+    WorkbenchEvent,
+)
+
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
+)
+logger = logging.getLogger("jarvis.server")
+
+WEB_DIR = Path(__file__).resolve().parent.parent / "web"
+
+
+def _token_matches(expected: str, supplied: Optional[str]) -> bool:
+    if not expected:
+        return False
+    if not supplied:
+        return False
+    return hmac.compare_digest(expected.strip(), supplied.strip())
+
+
+def create_app(settings: Optional[Settings] = None) -> FastAPI:
+    cfg = settings or load_settings()
+    cfg.ensure_data_dir()
+
+    budget_guard = BudgetGuard(
+        db_path=cfg.data_dir / "usage.db",
+        monthly_budget_usd=cfg.monthly_budget_usd,
+        warn_threshold_pct=cfg.warn_threshold_pct,
+        free_tier_mode=cfg.free_tier_mode,
+    )
+    agy_bridge = AgyBridge(
+        agy_bin=cfg.agy_bin,
+        cwd=cfg.agy_cwd,
+        data_dir=cfg.data_dir,
+        timeout_sec=cfg.agy_timeout_sec,
+    )
+
+    app = FastAPI(title="J.A.R.V.I.S. Voice Bridge", version=__version__)
+    app.state.settings = cfg
+    app.state.budget_guard = budget_guard
+    app.state.agy_bridge = agy_bridge
+
+    def verify_http_token(
+        authorization: Optional[str] = Header(default=None),
+        token: Optional[str] = Query(default=None),
+    ) -> None:
+        supplied = token
+        if authorization and authorization.lower().startswith("bearer "):
+            supplied = authorization[7:].strip()
+        if not _token_matches(cfg.bridge_token, supplied):
+            raise HTTPException(status_code=401, detail="Unauthorized")
+
+    @app.get("/health")
+    async def health() -> dict:
+        allowed, snap = budget_guard.is_live_allowed()
+        return {
+            "status": "ok",
+            "version": __version__,
+            "live_ready": cfg.has_gemini_key and allowed,
+            "free_tier_mode": cfg.free_tier_mode,
+            "model": cfg.live_model,
+            "voice": cfg.voice_name,
+            "budget_capped": snap.capped,
+        }
+
+    @app.get("/api/budget", dependencies=[Depends(verify_http_token)])
+    async def get_budget() -> dict:
+        return budget_guard.snapshot().model_dump()
+
+    @app.get("/api/workbench/history", dependencies=[Depends(verify_http_token)])
+    async def get_history() -> dict:
+        return {
+            "conversation_id": agy_bridge.conversation_id,
+            "items": agy_bridge.recent_history(),
+        }
+
+    @app.get("/", response_class=HTMLResponse)
+    async def web_hud() -> HTMLResponse:
+        index_path = WEB_DIR / "index.html"
+        if not index_path.is_file():
+            return HTMLResponse("<h1>J.A.R.V.I.S. Voice Bridge</h1><p>HUD missing.</p>")
+        return HTMLResponse(index_path.read_text(encoding="utf-8"))
+
+    @app.websocket("/ws")
+    async def voice_ws(ws: WebSocket, token: Optional[str] = Query(default=None)) -> None:
+        auth_header = ws.headers.get("authorization", "")
+        supplied = token
+        if auth_header.lower().startswith("bearer "):
+            supplied = auth_header[7:].strip()
+
+        if not _token_matches(cfg.bridge_token, supplied):
+            await ws.close(code=4401, reason="Unauthorized")
+            return
+
+        await ws.accept()
+        logger.info("HUD/Android client connected")
+
+        async def send_json_safe(payload: dict) -> None:
+            try:
+                await ws.send_json(payload)
+            except Exception:
+                pass
+
+        async def send_audio_safe(pcm_bytes: bytes) -> None:
+            try:
+                await ws.send_bytes(pcm_bytes)
+            except Exception:
+                pass
+
+        live_session = GeminiLiveSession(
+            settings=cfg,
+            budget_guard=budget_guard,
+            agy_bridge=agy_bridge,
+            send_audio=send_audio_safe,
+            send_json=send_json_safe,
+        )
+
+        # Send initial budget & idle state immediately
+        allowed, snap = budget_guard.is_live_allowed()
+        await send_json_safe(snap.model_dump())
+        await send_json_safe(
+            StatusEvent(
+                state="idle" if (cfg.has_gemini_key and allowed) else "fallback",
+                mode="live" if (cfg.has_gemini_key and allowed) else "fallback",
+                model=cfg.live_model,
+                conversation_id=agy_bridge.conversation_id,
+                detail="Verbunden mit J.A.R.V.I.S.",
+            ).model_dump()
+        )
+
+        async def _handle_text_prompt(prompt_text: str) -> None:
+            """0-€ fallback & typed workbench path: directly runs agy and returns spoken summary."""
+            await send_json_safe(
+                TranscriptEvent(role="user", text=prompt_text, final=True).model_dump()
+            )
+            await send_json_safe(
+                StatusEvent(
+                    state="building",
+                    mode="fallback",
+                    conversation_id=agy_bridge.conversation_id,
+                    detail="J.A.R.V.I.S. Werkbank arbeitet…",
+                ).model_dump()
+            )
+
+            async def _emit_wb(ev: WorkbenchEvent) -> None:
+                await send_json_safe(ev.model_dump())
+
+            async def _emit_approval(ev: ApprovalRequestEvent) -> None:
+                await send_json_safe(ev.model_dump())
+
+            res = await agy_bridge.run_task(
+                task=prompt_text,
+                emit_workbench=_emit_wb,
+                emit_approval=_emit_approval,
+            )
+            await send_json_safe(
+                TranscriptEvent(role="assistant", text=res.spoken_summary, final=True).model_dump()
+            )
+            await send_json_safe(FallbackSpeechEvent(text=res.spoken_summary).model_dump())
+            await send_json_safe(
+                StatusEvent(
+                    state="idle",
+                    mode="fallback",
+                    conversation_id=res.conversation_id,
+                    detail="Bereit",
+                ).model_dump()
+            )
+
+        try:
+            while True:
+                msg = await ws.receive()
+                if msg.get("type") == "websocket.disconnect":
+                    break
+
+                if msg.get("bytes") is not None:
+                    await live_session.push_pcm_audio(msg["bytes"])
+                    continue
+
+                raw_text = msg.get("text")
+                if not raw_text:
+                    continue
+
+                try:
+                    ctrl = ClientControlMessage.model_validate(json.loads(raw_text))
+                except Exception as exc:
+                    await send_json_safe(
+                        StatusEvent(state="error", detail=f"Ungültige Nachricht: {exc}").model_dump()
+                    )
+                    continue
+
+                if ctrl.type == "ping":
+                    await send_json_safe(PongEvent().model_dump())
+                elif ctrl.type == "get_budget":
+                    await send_json_safe(budget_guard.snapshot().model_dump())
+                elif ctrl.type == "start_live":
+                    if ctrl.mode == "fallback":
+                        await live_session.stop()
+                        await send_json_safe(
+                            StatusEvent(
+                                state="fallback",
+                                mode="fallback",
+                                conversation_id=agy_bridge.conversation_id,
+                                detail="0-€-Fallback-Modus aktiv",
+                            ).model_dump()
+                        )
+                    else:
+                        await live_session.start()
+                elif ctrl.type == "stop_live":
+                    await live_session.stop()
+                    await send_json_safe(
+                        StatusEvent(
+                            state="idle",
+                            mode="live",
+                            model=cfg.live_model,
+                            conversation_id=agy_bridge.conversation_id,
+                            detail="Standby",
+                        ).model_dump()
+                    )
+                elif ctrl.type == "audio_end":
+                    await live_session.signal_audio_end()
+                elif ctrl.type == "text_prompt" and ctrl.text:
+                    asyncio.create_task(_handle_text_prompt(ctrl.text.strip()))
+                elif ctrl.type == "approval_response" and ctrl.approval_id is not None:
+                    agy_bridge.resolve_approval(ctrl.approval_id, bool(ctrl.approved))
+                elif ctrl.type == "new_conversation":
+                    agy_bridge.reset_conversation()
+                    await send_json_safe(
+                        WorkbenchEvent(
+                            kind="step",
+                            title="Neue Session",
+                            detail="Werkbank-Kontext zurückgesetzt.",
+                        ).model_dump()
+                    )
+        except WebSocketDisconnect:
+            pass
+        finally:
+            await live_session.stop()
+            logger.info("HUD/Android client disconnected")
+
+    return app
+
+
+app = create_app()

@@ -1,0 +1,25 @@
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+*.db
+*.sqlite*
+.env
+*.env
+!*.env.example
+
+# Android / Gradle
+android/.gradle/
+android/local.properties
+android/**/build/
+android/.idea/
+*.apk
+*.aab
+*.jks
+*.keystore
+# Downloaded ONNX models (fetched automatically in GitHub Actions or via script)
+android/app/src/main/assets/*.onnx
+
+# OS / Misc
+.DS_Store
+*.log

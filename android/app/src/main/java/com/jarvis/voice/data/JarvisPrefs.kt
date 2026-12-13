@@ -1,0 +1,38 @@
+package com.jarvis.voice.data
+
+import android.content.Context
+import android.content.SharedPreferences
+
+class JarvisPrefs(context: Context) {
+    private val prefs: SharedPreferences =
+        context.getSharedPreferences("jarvis_voice_prefs", Context.MODE_PRIVATE)
+
+    var serverUrl: String
+        get() = prefs.getString(KEY_SERVER_URL, DEFAULT_SERVER_URL) ?: DEFAULT_SERVER_URL
+        set(value) = prefs.edit().putString(KEY_SERVER_URL, value.trim()).apply()
+
+    var bridgeToken: String
+        get() = prefs.getString(KEY_BRIDGE_TOKEN, "") ?: ""
+        set(value) = prefs.edit().putString(KEY_BRIDGE_TOKEN, value.trim()).apply()
+
+    var wakeWordEnabled: Boolean
+        get() = prefs.getBoolean(KEY_WAKE_WORD_ENABLED, false)
+        set(value) = prefs.edit().putBoolean(KEY_WAKE_WORD_ENABLED, value).apply()
+
+    var wakeWordThreshold: Float
+        get() = prefs.getFloat(KEY_WAKE_WORD_THRESHOLD, 0.45f)
+        set(value) = prefs.edit().putFloat(KEY_WAKE_WORD_THRESHOLD, value.coerceIn(0.15f, 0.90f)).apply()
+
+    var preferFallbackMode: Boolean
+        get() = prefs.getBoolean(KEY_PREFER_FALLBACK, false)
+        set(value) = prefs.edit().putBoolean(KEY_PREFER_FALLBACK, value).apply()
+
+    companion object {
+        const val DEFAULT_SERVER_URL = "ws://192.168.0.8:8765/ws"
+        private const val KEY_SERVER_URL = "server_url"
+        private const val KEY_BRIDGE_TOKEN = "bridge_token"
+        private const val KEY_WAKE_WORD_ENABLED = "wake_word_enabled"
+        private const val KEY_WAKE_WORD_THRESHOLD = "wake_word_threshold"
+        private const val KEY_PREFER_FALLBACK = "prefer_fallback"
+    }
+}

@@ -1,0 +1,101 @@
+"""Unit and integration tests for J.A.R.V.I.S. Voice Bridge."""
+
+from __future__ import annotations
+
+from pathlib import Path
+import pytest
+from fastapi.testclient import TestClient
+
+from jarvis_voice.agy_bridge import AgyBridge, detect_risky_intent, summarize_for_speech
+from jarvis_voice.budget_guard import BudgetGuard
+from jarvis_voice.config import Settings
+from jarvis_voice.server import create_app
+
+
+def test_budget_guard_tracks_and_hard_caps(tmp_path: Path) -> None:
+    guard = BudgetGuard(
+        db_path=tmp_path / "usage.db",
+        monthly_budget_usd=1.00,
+        warn_threshold_pct=75,
+        free_tier_mode=True,
+    )
+    allowed, snap = guard.is_live_allowed()
+    assert allowed is True
+    assert snap.spent_usd == 0.0
+    assert snap.warn is False
+    assert snap.capped is False
+
+    # 100k audio output tokens = $1.20 -> triggers hard cap!
+    snap2 = guard.record_usage(model="gemini-4-live", response_audio_tokens=100_000)
+    assert snap2.spent_usd >= 1.00
+    assert snap2.capped is True
+    assert snap2.warn is True
+    allowed2, _ = guard.is_live_allowed()
+    assert allowed2 is False
+
+
+def test_risky_intent_detection() -> None:
+    assert detect_risky_intent("Bitte Home Assistant neu starten") is not None
+    assert detect_risky_intent("Starte Home Assistant restart") is not None
+    assert detect_risky_intent("Lösche die Automation Licht Keller") is not None
+    assert detect_risky_intent("Löse die Alarmsirene aus") is not None
+    assert detect_risky_intent("Deaktiviere Tailscale Routing") is not None
+    assert detect_risky_intent("Wie warm ist es im Serverraum?") is None
+    assert detect_risky_intent("Bau mir eine neue Automation fürs Kellerlicht") is None
+
+
+def test_summarize_for_speech_strips_code() -> None:
+    md = "## Ergebnis\nHier ist der Code:\n```yaml\nalias: Test\n```\nAlles erledigt, Boss."
+    spoken = summarize_for_speech(md)
+    assert "```" not in spoken
+    assert "alias: Test" not in spoken
+    assert "Display" in spoken
+    assert "Alles erledigt" in spoken
+
+
+def test_fastapi_health_auth_and_websocket(tmp_path: Path) -> None:
+    cfg = Settings(
+        GEMINI_API_KEY="",
+        JARVIS_BRIDGE_TOKEN="super-secret-test-token",
+        JARVIS_MONTHLY_BUDGET_USD=8.50,
+        JARVIS_DATA_DIR=tmp_path,
+    )
+    app = create_app(cfg)
+    client = TestClient(app)
+
+    r = client.get("/health")
+    assert r.status_code == 200
+    body = r.json()
+    assert body["status"] == "ok"
+    assert body["live_ready"] is False  # no API key configured in test
+
+    # Auth rejection
+    assert client.get("/api/budget").status_code == 401
+    assert client.get("/api/budget", headers={"Authorization": "Bearer wrong"}).status_code == 401
+
+    # Auth success
+    ok = client.get("/api/budget", headers={"Authorization": "Bearer super-secret-test-token"})
+    assert ok.status_code == 200
+    assert ok.json()["limit_usd"] == 8.50
+
+    # WebSocket ping & fallback mode when no key
+    with client.websocket_connect("/ws?token=super-secret-test-token") as ws:
+        budget_msg = ws.receive_json()
+        assert budget_msg["type"] == "budget_update"
+        status_msg = ws.receive_json()
+        assert status_msg["type"] == "status"
+        assert status_msg["mode"] == "fallback"
+
+        ws.send_json({"type": "ping"})
+        pong = ws.receive_json()
+        assert pong["type"] == "pong"
+
+
+@pytest.mark.asyncio
+async def test_agy_bridge_conversation_persistence(tmp_path: Path) -> None:
+    bridge = AgyBridge(agy_bin="/bin/echo", cwd=str(tmp_path), data_dir=tmp_path)
+    assert bridge.conversation_id == ""
+    bridge.conversation_id = "conv-1234"
+    assert bridge.conversation_id == "conv-1234"
+    bridge.reset_conversation()
+    assert bridge.conversation_id == ""

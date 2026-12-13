@@ -1,0 +1,403 @@
+package com.jarvis.voice
+
+import android.app.Application
+import androidx.lifecycle.AndroidViewModel
+import androidx.lifecycle.viewModelScope
+import com.jarvis.voice.audio.FallbackVoiceEngine
+import com.jarvis.voice.audio.OpenWakeWordEngine
+import com.jarvis.voice.audio.VoiceAudioEngine
+import com.jarvis.voice.data.JarvisPrefs
+import com.jarvis.voice.net.JarvisSocketListener
+import com.jarvis.voice.net.JarvisWebSocketClient
+import com.jarvis.voice.service.WakeWordService
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
+import org.json.JSONObject
+
+data class BudgetUi(
+    val month: String = "",
+    val spentUsd: Double = 0.0,
+    val limitUsd: Double = 8.50,
+    val pct: Double = 0.0,
+    val warn: Boolean = false,
+    val capped: Boolean = false,
+    val freeTierMode: Boolean = true,
+    val totalTokens: Long = 0L
+)
+
+data class FeedItem(
+    val id: Long = System.nanoTime(),
+    val kind: String, // user, assistant, tool, output, error, system
+    val title: String,
+    val body: String
+)
+
+data class PendingApproval(
+    val approvalId: String,
+    val action: String,
+    val reason: String
+)
+
+data class JarvisUiState(
+    val connected: Boolean = false,
+    val voiceState: String = "idle", // idle, connecting, listening, thinking, speaking, building, fallback, error
+    val mode: String = "live",       // live or fallback
+    val model: String = "",
+    val detail: String = "Tippe auf den Arc-Reactor oder sage „Hey Jarvis“",
+    val amplitude: Float = 0f,
+    val liveSessionActive: Boolean = false,
+    val wakeWordEnabled: Boolean = false,
+    val wakeModelsPresent: Boolean = false,
+    val wakeThreshold: Float = 0.45f,
+    val preferFallback: Boolean = false,
+    val serverUrl: String = JarvisPrefs.DEFAULT_SERVER_URL,
+    val bridgeToken: String = "",
+    val budget: BudgetUi = BudgetUi(),
+    val feed: List<FeedItem> = emptyList(),
+    val pendingApproval: PendingApproval? = null
+)
+
+class JarvisViewModel(application: Application) : AndroidViewModel(application), JarvisSocketListener {
+
+    private val appContext = application.applicationContext
+    private val prefs = JarvisPrefs(appContext)
+
+    private val _ui = MutableStateFlow(
+        JarvisUiState(
+            serverUrl = prefs.serverUrl,
+            bridgeToken = prefs.bridgeToken,
+            wakeWordEnabled = prefs.wakeWordEnabled && WakeWordService.isRunning,
+            wakeModelsPresent = OpenWakeWordEngine.modelsPresent(appContext),
+            wakeThreshold = prefs.wakeWordThreshold,
+            preferFallback = prefs.preferFallbackMode
+        )
+    )
+    val ui: StateFlow<JarvisUiState> = _ui.asStateFlow()
+
+    private val wsClient = JarvisWebSocketClient(this)
+
+    private val audioEngine = VoiceAudioEngine(
+        scope = viewModelScope,
+        onMicPcmChunk = { chunk -> wsClient.sendAudioChunk(chunk) },
+        onAmplitude = { amp -> _ui.update { it.copy(amplitude = amp) } }
+    )
+
+    private val fallbackEngine = FallbackVoiceEngine(
+        context = appContext,
+        onRecognizedText = { text -> sendTextPrompt(text) },
+        onListeningChanged = { listening ->
+            _ui.update {
+                it.copy(
+                    voiceState = if (listening) "listening" else "idle",
+                    detail = if (listening) "Höre zu (0-€-Modus)…" else "Bereit"
+                )
+            }
+            if (!listening && _ui.value.wakeWordEnabled) {
+                WakeWordService.resumeMic(appContext)
+            }
+        },
+        onError = { err -> appendFeed("error", "SPRACHERKENNUNG", err) }
+    )
+
+    @Volatile
+    private var pendingAutoStartLive = false
+
+    init {
+        if (prefs.bridgeToken.isNotBlank()) {
+            connect()
+        }
+    }
+
+    fun connect() {
+        val url = prefs.serverUrl
+        val token = prefs.bridgeToken
+        if (token.isBlank()) {
+            _ui.update {
+                it.copy(
+                    connected = false,
+                    detail = "Bitte zuerst Bridge-Token in den Einstellungen eintragen."
+                )
+            }
+            return
+        }
+        _ui.update { it.copy(voiceState = "connecting", detail = "Verbinde mit $url…") }
+        wsClient.connect(url, token)
+    }
+
+    fun saveSettings(
+        serverUrl: String,
+        bridgeToken: String,
+        wakeThreshold: Float,
+        preferFallback: Boolean
+    ) {
+        prefs.serverUrl = serverUrl
+        prefs.bridgeToken = bridgeToken
+        prefs.wakeWordThreshold = wakeThreshold
+        prefs.preferFallbackMode = preferFallback
+        _ui.update {
+            it.copy(
+                serverUrl = prefs.serverUrl,
+                bridgeToken = prefs.bridgeToken,
+                wakeThreshold = prefs.wakeWordThreshold,
+                preferFallback = prefs.preferFallbackMode
+            )
+        }
+        connect()
+    }
+
+    fun setWakeWordEnabled(enabled: Boolean) {
+        prefs.wakeWordEnabled = enabled
+        if (enabled) {
+            WakeWordService.start(appContext)
+        } else {
+            WakeWordService.stop(appContext)
+        }
+        _ui.update { it.copy(wakeWordEnabled = enabled) }
+    }
+
+    fun onOrbTapped() {
+        if (!_ui.value.connected) {
+            pendingAutoStartLive = true
+            connect()
+            return
+        }
+        if (_ui.value.liveSessionActive) {
+            stopVoiceSession()
+        } else {
+            startVoiceSession()
+        }
+    }
+
+    fun triggerAutoStartFromWakeWord() {
+        if (_ui.value.connected) {
+            startVoiceSession()
+        } else {
+            pendingAutoStartLive = true
+            connect()
+        }
+    }
+
+    fun startVoiceSession() {
+        if (!_ui.value.connected) {
+            pendingAutoStartLive = true
+            connect()
+            return
+        }
+
+        // Release mic from background wake-word service before capturing live voice
+        WakeWordService.pauseMic(appContext)
+
+        val useFallback = _ui.value.preferFallback || _ui.value.budget.capped || _ui.value.mode == "fallback"
+        if (useFallback) {
+            _ui.update {
+                it.copy(
+                    liveSessionActive = false,
+                    mode = "fallback",
+                    voiceState = "listening",
+                    detail = "Sprich jetzt (0-€-Modus)…"
+                )
+            }
+            fallbackEngine.startListening()
+            return
+        }
+
+        _ui.update {
+            it.copy(
+                liveSessionActive = true,
+                voiceState = "connecting",
+                detail = "Starte Gemini Live…"
+            )
+        }
+        wsClient.sendStartLive("live")
+        audioEngine.startCapture()
+    }
+
+    fun stopVoiceSession() {
+        audioEngine.stopCapture()
+        audioEngine.interruptPlayback()
+        fallbackEngine.stopListening()
+        fallbackEngine.stopSpeaking()
+        if (_ui.value.liveSessionActive) {
+            wsClient.sendStopLive()
+        }
+        _ui.update {
+            it.copy(
+                liveSessionActive = false,
+                voiceState = "idle",
+                amplitude = 0f,
+                detail = "Standby – sag „Hey Jarvis“ oder tippe den Arc-Reactor"
+            )
+        }
+        if (_ui.value.wakeWordEnabled) {
+            WakeWordService.resumeMic(appContext)
+        }
+    }
+
+    fun sendTextPrompt(text: String) {
+        val clean = text.trim()
+        if (clean.isEmpty()) return
+        if (!_ui.value.connected) {
+            appendFeed("error", "OFFLINE", "Nicht mit dem Server verbunden.")
+            return
+        }
+        wsClient.sendTextPrompt(clean)
+    }
+
+    fun respondApproval(approved: Boolean) {
+        val current = _ui.value.pendingApproval ?: return
+        wsClient.sendApproval(current.approvalId, approved)
+        appendFeed(
+            "system",
+            if (approved) "FREIGEGEBEN" else "ABGEBROCHEN",
+            current.action
+        )
+        _ui.update { it.copy(pendingApproval = null) }
+    }
+
+    fun resetConversation() {
+        wsClient.sendNewConversation()
+    }
+
+    // --- JarvisSocketListener ---
+
+    override fun onConnected() {
+        _ui.update {
+            it.copy(
+                connected = true,
+                voiceState = "idle",
+                detail = "Mit J.A.R.V.I.S. verbunden"
+            )
+        }
+        appendFeed("system", "SYSTEM", "Verbindung zur Voice-Bridge hergestellt.")
+        if (pendingAutoStartLive) {
+            pendingAutoStartLive = false
+            startVoiceSession()
+        }
+    }
+
+    override fun onDisconnected(reason: String) {
+        audioEngine.stopCapture()
+        _ui.update {
+            it.copy(
+                connected = false,
+                liveSessionActive = false,
+                voiceState = "error",
+                amplitude = 0f,
+                detail = "Offline: $reason"
+            )
+        }
+        if (_ui.value.wakeWordEnabled) {
+            WakeWordService.resumeMic(appContext)
+        }
+    }
+
+    override fun onAudioBytes(pcm24k: ByteArray) {
+        audioEngine.playPcm24k(pcm24k)
+    }
+
+    override fun onJsonMessage(json: JSONObject) {
+        when (json.optString("type")) {
+            "budget_update" -> {
+                _ui.update {
+                    it.copy(
+                        budget = BudgetUi(
+                            month = json.optString("month"),
+                            spentUsd = json.optDouble("spent_usd", 0.0),
+                            limitUsd = json.optDouble("limit_usd", 8.50),
+                            pct = json.optDouble("pct", 0.0),
+                            warn = json.optBoolean("warn", false),
+                            capped = json.optBoolean("capped", false),
+                            freeTierMode = json.optBoolean("free_tier_mode", true),
+                            totalTokens = json.optLong("total_tokens", 0L)
+                        )
+                    )
+                }
+            }
+
+            "status" -> {
+                val state = json.optString("state", "idle")
+                val mode = json.optString("mode", _ui.value.mode)
+                val model = json.optString("model", _ui.value.model)
+                val detail = json.optString("detail", "")
+                val stillLive = _ui.value.liveSessionActive && state !in setOf("idle", "fallback", "error")
+                if (!stillLive && audioEngine.isCapturing) {
+                    audioEngine.stopCapture()
+                    if (_ui.value.wakeWordEnabled) {
+                        WakeWordService.resumeMic(appContext)
+                    }
+                }
+                _ui.update {
+                    it.copy(
+                        voiceState = state,
+                        mode = mode,
+                        model = model,
+                        liveSessionActive = stillLive,
+                        detail = detail.ifBlank { it.detail }
+                    )
+                }
+            }
+
+            "transcript" -> {
+                val role = json.optString("role", "assistant")
+                val text = json.optString("text", "").trim()
+                if (text.isNotEmpty()) {
+                    appendFeed(
+                        kind = if (role == "user") "user" else "assistant",
+                        title = if (role == "user") "ANDY" else "J.A.R.V.I.S.",
+                        body = text
+                    )
+                }
+            }
+
+            "workbench_event" -> {
+                val kind = json.optString("kind", "tool")
+                val title = json.optString("title", "Werkbank")
+                val detail = json.optString("detail", "")
+                appendFeed(
+                    kind = if (kind == "error") "error" else if (kind == "output") "output" else "tool",
+                    title = "WERKBANK · $title",
+                    body = detail
+                )
+            }
+
+            "approval_request" -> {
+                _ui.update {
+                    it.copy(
+                        pendingApproval = PendingApproval(
+                            approvalId = json.optString("approval_id"),
+                            action = json.optString("action"),
+                            reason = json.optString("reason")
+                        )
+                    )
+                }
+            }
+
+            "audio_interrupt" -> {
+                audioEngine.interruptPlayback()
+            }
+
+            "fallback_speech" -> {
+                val text = json.optString("text", "")
+                if (text.isNotBlank()) {
+                    fallbackEngine.speak(text)
+                }
+            }
+        }
+    }
+
+    private fun appendFeed(kind: String, title: String, body: String) {
+        _ui.update { state ->
+            val updated = (state.feed + FeedItem(kind = kind, title = title, body = body)).takeLast(80)
+            state.copy(feed = updated)
+        }
+    }
+
+    override fun onCleared() {
+        audioEngine.release()
+        fallbackEngine.release()
+        wsClient.disconnect()
+        super.onCleared()
+    }
+}

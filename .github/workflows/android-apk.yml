@@ -1,0 +1,80 @@
+name: Build J.A.R.V.I.S. Voice APK & Test Backend
+
+on:
+  push:
+    branches: ["main"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  backend-tests:
+    name: Backend Tests (Python)
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: backend
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+      - name: Install dependencies & run pytest
+        run: |
+          uv sync
+          uv run pytest -v
+
+  build-android-apk:
+    name: Build Android APK (with Hey Jarvis ONNX)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Download openWakeWord ONNX models (hey_jarvis)
+        run: |
+          mkdir -p android/app/src/main/assets
+          BASE="https://github.com/dscripka/openWakeWord/releases/download/v0.5.1"
+          curl -fsSL "$BASE/melspectrogram.onnx" -o android/app/src/main/assets/melspectrogram.onnx
+          curl -fsSL "$BASE/embedding_model.onnx" -o android/app/src/main/assets/embedding_model.onnx
+          curl -fsSL "$BASE/hey_jarvis_v0.1.onnx" -o android/app/src/main/assets/hey_jarvis_v0.1.onnx
+          ls -lh android/app/src/main/assets/*.onnx
+          test -s android/app/src/main/assets/melspectrogram.onnx
+          test -s android/app/src/main/assets/embedding_model.onnx
+          test -s android/app/src/main/assets/hey_jarvis_v0.1.onnx
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: 8.11.1
+
+      - name: Build Debug APK
+        working-directory: android
+        run: gradle assembleDebug --no-daemon --stacktrace
+
+      - name: Prepare APK filename
+        run: |
+          cp android/app/build/outputs/apk/debug/app-debug.apk JarvisVoice-debug.apk
+          ls -lh JarvisVoice-debug.apk
+
+      - name: Upload APK Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: jarvis-voice-apk
+          path: JarvisVoice-debug.apk
+          retention-days: 30
+
+      - name: Publish rolling latest-apk Release (direct mobile download)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release delete latest-apk --cleanup-tag --yes || true
+          gh release create latest-apk JarvisVoice-debug.apk \
+            --target "${{ github.sha }}" \
+            --title "J.A.R.V.I.S. Voice APK (Latest)" \
+            --notes "Automatischer Build inkl. openWakeWord hey_jarvis ONNX-Modellen." \
+            --prerelease
