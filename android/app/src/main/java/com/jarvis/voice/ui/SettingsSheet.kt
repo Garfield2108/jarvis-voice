@@ -36,9 +36,10 @@ import com.jarvis.voice.JarvisUiState
 fun SettingsSheet(
     state: JarvisUiState,
     onDismiss: () -> Unit,
-    onSave: (serverUrl: String, token: String, threshold: Float, preferFallback: Boolean) -> Unit
+    onSave: (serverUrl: String, externalUrl: String, token: String, threshold: Float, preferFallback: Boolean) -> Unit
 ) {
     var serverUrl by remember { mutableStateOf(state.serverUrl) }
+    var externalUrl by remember { mutableStateOf(state.externalUrl) }
     var token by remember { mutableStateOf(state.bridgeToken) }
     var threshold by remember { mutableFloatStateOf(state.wakeThreshold) }
     var preferFallback by remember { mutableStateOf(state.preferFallback) }
@@ -65,7 +66,16 @@ fun SettingsSheet(
             OutlinedTextField(
                 value = serverUrl,
                 onValueChange = { serverUrl = it },
-                label = { Text("Voice-Bridge WebSocket URL") },
+                label = { Text("Heim-URL (WLAN)") },
+                singleLine = true,
+                modifier = Modifier.fillMaxWidth()
+            )
+
+            OutlinedTextField(
+                value = externalUrl,
+                onValueChange = { externalUrl = it },
+                label = { Text("Externe WSS-URL (unterwegs ohne Tailscale)") },
+                placeholder = { Text("wss://jarvis.deinedomain.ch/ws") },
                 singleLine = true,
                 modifier = Modifier.fillMaxWidth()
             )
@@ -114,7 +124,7 @@ fun SettingsSheet(
 
             Button(
                 onClick = {
-                    onSave(serverUrl, token, threshold, preferFallback)
+                    onSave(serverUrl, externalUrl, token, threshold, preferFallback)
                     onDismiss()
                 },
                 modifier = Modifier.fillMaxWidth(),

@@ -145,3 +145,21 @@ def test_one_time_setup_flow_and_self_lock(tmp_path: Path, monkeypatch: pytest.M
     assert (env_file.stat().st_mode & 0o777) == 0o600
     assert "AIzaSyExampleKey123456789" in env_file.read_text(encoding="utf-8")
 
+
+def test_auth_rate_limiter_blocks_after_10_failures(tmp_path: Path) -> None:
+    cfg = Settings(
+        GEMINI_API_KEY="",
+        JARVIS_BRIDGE_TOKEN="correct-token",
+        JARVIS_DATA_DIR=tmp_path,
+    )
+    client = TestClient(create_app(cfg))
+    hdrs = {"Authorization": "Bearer wrong", "X-Forwarded-For": "203.0.113.42"}
+    for _ in range(10):
+        assert client.get("/api/budget", headers=hdrs).status_code == 401
+    # 11th attempt from same IP must be rate-limited (429)
+    assert client.get("/api/budget", headers=hdrs).status_code == 429
+    # Different IP is unaffected
+    ok_hdrs = {"Authorization": "Bearer correct-token", "X-Forwarded-For": "203.0.113.99"}
+    assert client.get("/api/budget", headers=ok_hdrs).status_code == 200
+
+

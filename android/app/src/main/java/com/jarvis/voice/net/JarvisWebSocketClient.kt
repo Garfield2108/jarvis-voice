@@ -10,18 +10,30 @@ import okio.ByteString
 import okio.ByteString.Companion.toByteString
 import org.json.JSONObject
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
 
 interface JarvisSocketListener {
-    fun onConnected()
+    fun onConnected(routeLabel: String)
     fun onDisconnected(reason: String)
     fun onJsonMessage(json: JSONObject)
     fun onAudioBytes(pcm24k: ByteArray)
 }
 
+/**
+ * Dual-URL OkHttp WebSocket client:
+ * Tries the local HomeWlan URL first (fast 2.5s timeout), and automatically fails over
+ * to the encrypted external WSS URL (without needing Tailscale!) when away from home.
+ */
 class JarvisWebSocketClient(
     private val listener: JarvisSocketListener
 ) {
-    private val client = OkHttpClient.Builder()
+    private val localClient = OkHttpClient.Builder()
+        .pingInterval(20, TimeUnit.SECONDS)
+        .connectTimeout(2500, TimeUnit.MILLISECONDS)
+        .readTimeout(0, TimeUnit.MILLISECONDS)
+        .build()
+
+    private val externalClient = OkHttpClient.Builder()
         .pingInterval(20, TimeUnit.SECONDS)
         .connectTimeout(10, TimeUnit.SECONDS)
         .readTimeout(0, TimeUnit.MILLISECONDS)
@@ -34,26 +46,64 @@ class JarvisWebSocketClient(
     var isConnected: Boolean = false
         private set
 
-    fun connect(serverUrl: String, bearerToken: String) {
-        disconnect()
-        val trimmedUrl = serverUrl.trim()
-        if (trimmedUrl.isEmpty()) {
-            listener.onDisconnected("Keine Server-URL konfiguriert")
-            return
-        }
+    private val generation = AtomicInteger(0)
 
-        val reqBuilder = Request.Builder().url(trimmedUrl)
+    fun connectWithFailover(localUrl: String, externalUrl: String, bearerToken: String) {
+        disconnect()
+        val gen = generation.incrementAndGet()
+        val cleanLocal = normalizeWsUrl(localUrl)
+        val cleanExternal = normalizeWsUrl(externalUrl)
+
+        when {
+            cleanLocal.isNotEmpty() -> {
+                openSocket(
+                    client = localClient,
+                    url = cleanLocal,
+                    routeLabel = "LOKAL",
+                    bearerToken = bearerToken,
+                    gen = gen,
+                    fallbackUrl = cleanExternal.takeIf { it.isNotEmpty() && it != cleanLocal }
+                )
+            }
+            cleanExternal.isNotEmpty() -> {
+                openSocket(
+                    client = externalClient,
+                    url = cleanExternal,
+                    routeLabel = "EXTERN",
+                    bearerToken = bearerToken,
+                    gen = gen,
+                    fallbackUrl = null
+                )
+            }
+            else -> listener.onDisconnected("Keine Server-URL konfiguriert")
+        }
+    }
+
+    private fun openSocket(
+        client: OkHttpClient,
+        url: String,
+        routeLabel: String,
+        bearerToken: String,
+        gen: Int,
+        fallbackUrl: String?
+    ) {
+        val reqBuilder = Request.Builder().url(url)
         if (bearerToken.isNotBlank()) {
             reqBuilder.addHeader("Authorization", "Bearer ${bearerToken.trim()}")
         }
 
-        webSocket = client.newWebSocket(reqBuilder.build(), object : WebSocketListener() {
+        val ws = client.newWebSocket(reqBuilder.build(), object : WebSocketListener() {
             override fun onOpen(webSocket: WebSocket, response: Response) {
+                if (generation.get() != gen) {
+                    webSocket.close(1000, "Stale connection")
+                    return
+                }
                 isConnected = true
-                listener.onConnected()
+                listener.onConnected(routeLabel)
             }
 
             override fun onMessage(webSocket: WebSocket, text: String) {
+                if (generation.get() != gen) return
                 try {
                     listener.onJsonMessage(JSONObject(text))
                 } catch (e: Exception) {
@@ -62,24 +112,41 @@ class JarvisWebSocketClient(
             }
 
             override fun onMessage(webSocket: WebSocket, bytes: ByteString) {
+                if (generation.get() != gen) return
                 listener.onAudioBytes(bytes.toByteArray())
             }
 
             override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
+                if (generation.get() != gen) return
                 isConnected = false
                 webSocket.close(1000, null)
                 listener.onDisconnected(reason.ifBlank { "Verbindung geschlossen ($code)" })
             }
 
             override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
+                if (generation.get() != gen) return
                 isConnected = false
+                if (!fallbackUrl.isNullOrBlank()) {
+                    Log.i(TAG, "Local route unreachable ($url), failing over to external WSS route")
+                    openSocket(
+                        client = externalClient,
+                        url = fallbackUrl,
+                        routeLabel = "EXTERN",
+                        bearerToken = bearerToken,
+                        gen = gen,
+                        fallbackUrl = null
+                    )
+                    return
+                }
                 val codeInfo = response?.code?.let { "HTTP $it · " } ?: ""
                 listener.onDisconnected("$codeInfo${t.message ?: "Verbindungsfehler"}")
             }
         })
+        webSocket = ws
     }
 
     fun disconnect() {
+        generation.incrementAndGet()
         isConnected = false
         webSocket?.close(1000, "Client disconnect")
         webSocket = null
@@ -124,6 +191,18 @@ class JarvisWebSocketClient(
 
     fun sendNewConversation() {
         sendJson(JSONObject().put("type", "new_conversation"))
+    }
+
+    private fun normalizeWsUrl(raw: String): String {
+        val trimmed = raw.trim().removeSuffix("/")
+        if (trimmed.isEmpty()) return ""
+        val withScheme = when {
+            trimmed.startsWith("https://", ignoreCase = true) -> "wss://" + trimmed.substring(8)
+            trimmed.startsWith("http://", ignoreCase = true) -> "ws://" + trimmed.substring(7)
+            trimmed.startsWith("wss://", ignoreCase = true) || trimmed.startsWith("ws://", ignoreCase = true) -> trimmed
+            else -> "wss://$trimmed"
+        }
+        return if (withScheme.endsWith("/ws")) withScheme else "$withScheme/ws"
     }
 
     companion object {

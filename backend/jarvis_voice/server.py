@@ -6,10 +6,12 @@ import asyncio
 import hmac
 import json
 import logging
+import time
+from collections import defaultdict, deque
 from pathlib import Path
 from typing import Optional
 
-from fastapi import Depends, FastAPI, Header, HTTPException, Query, WebSocket, WebSocketDisconnect
+from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request, WebSocket, WebSocketDisconnect
 from fastapi.responses import HTMLResponse
 from pydantic import BaseModel
 
@@ -77,14 +79,49 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
     app.state.budget_guard = budget_guard
     app.state.agy_bridge = agy_bridge
 
+    # Sliding-window brute-force guard for public HTTPS/WSS tunnel exposure
+    auth_failures: dict[str, deque[float]] = defaultdict(deque)
+    AUTH_WINDOW_SEC = 300.0
+    AUTH_MAX_FAILURES = 10
+
+    def _client_ip(headers: object, direct_host: Optional[str]) -> str:
+        xff = ""
+        if hasattr(headers, "get"):
+            xff = str(headers.get("cf-connecting-ip") or headers.get("x-forwarded-for") or "")
+        if xff:
+            return xff.split(",")[0].strip()
+        return direct_host or "unknown"
+
+    def _check_rate_limit(ip: str) -> None:
+        now = time.monotonic()
+        q = auth_failures[ip]
+        while q and (now - q[0]) > AUTH_WINDOW_SEC:
+            q.popleft()
+        if len(q) >= AUTH_MAX_FAILURES:
+            raise HTTPException(
+                status_code=429,
+                detail="Zu viele fehlgeschlagene Anmeldeversuche. Bitte 5 Minuten warten.",
+            )
+
+    def _record_auth_failure(ip: str) -> None:
+        now = time.monotonic()
+        q = auth_failures[ip]
+        q.append(now)
+        while q and (now - q[0]) > AUTH_WINDOW_SEC:
+            q.popleft()
+
     def verify_http_token(
+        request: Request,
         authorization: Optional[str] = Header(default=None),
         token: Optional[str] = Query(default=None),
     ) -> None:
+        ip = _client_ip(request.headers, request.client.host if request.client else None)
+        _check_rate_limit(ip)
         supplied = token
         if authorization and authorization.lower().startswith("bearer "):
             supplied = authorization[7:].strip()
         if not _token_matches(cfg.bridge_token, supplied):
+            _record_auth_failure(ip)
             raise HTTPException(status_code=401, detail="Unauthorized")
 
     @app.get("/health")
@@ -144,8 +181,15 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
         return HTMLResponse(setup_path.read_text(encoding="utf-8"))
 
     @app.post("/api/setup/unlock")
-    async def setup_unlock(body: SetupUnlockBody) -> dict:
-        _verify_setup_code(body.code)
+    async def setup_unlock(body: SetupUnlockBody, request: Request) -> dict:
+        ip = _client_ip(request.headers, request.client.host if request.client else None)
+        _check_rate_limit(ip)
+        try:
+            _verify_setup_code(body.code)
+        except HTTPException as exc:
+            if exc.status_code == 401:
+                _record_auth_failure(ip)
+            raise
         return {
             "ok": True,
             "bridge_token": cfg.bridge_token,
@@ -154,8 +198,15 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
         }
 
     @app.post("/api/setup/save")
-    async def setup_save(body: SetupSaveBody) -> dict:
-        _verify_setup_code(body.code)
+    async def setup_save(body: SetupSaveBody, request: Request) -> dict:
+        ip = _client_ip(request.headers, request.client.host if request.client else None)
+        _check_rate_limit(ip)
+        try:
+            _verify_setup_code(body.code)
+        except HTTPException as exc:
+            if exc.status_code == 401:
+                _record_auth_failure(ip)
+            raise
         api_key = body.gemini_api_key.strip()
         if len(api_key) < 10:
             raise HTTPException(status_code=400, detail="API-Key sieht ungültig aus.")
@@ -183,12 +234,20 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
 
     @app.websocket("/ws")
     async def voice_ws(ws: WebSocket, token: Optional[str] = Query(default=None)) -> None:
+        ip = _client_ip(ws.headers, ws.client.host if ws.client else None)
+        try:
+            _check_rate_limit(ip)
+        except HTTPException:
+            await ws.close(code=4429, reason="Rate limited")
+            return
+
         auth_header = ws.headers.get("authorization", "")
         supplied = token
         if auth_header.lower().startswith("bearer "):
             supplied = auth_header[7:].strip()
 
         if not _token_matches(cfg.bridge_token, supplied):
+            _record_auth_failure(ip)
             await ws.close(code=4401, reason="Unauthorized")
             return
 

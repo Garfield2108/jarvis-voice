@@ -53,6 +53,8 @@ data class JarvisUiState(
     val wakeThreshold: Float = 0.45f,
     val preferFallback: Boolean = false,
     val serverUrl: String = JarvisPrefs.DEFAULT_SERVER_URL,
+    val externalUrl: String = "",
+    val routeLabel: String = "",
     val bridgeToken: String = "",
     val budget: BudgetUi = BudgetUi(),
     val feed: List<FeedItem> = emptyList(),
@@ -67,6 +69,7 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application),
     private val _ui = MutableStateFlow(
         JarvisUiState(
             serverUrl = prefs.serverUrl,
+            externalUrl = prefs.externalUrl,
             bridgeToken = prefs.bridgeToken,
             wakeWordEnabled = prefs.wakeWordEnabled && WakeWordService.isRunning,
             wakeModelsPresent = OpenWakeWordEngine.modelsPresent(appContext),
@@ -111,7 +114,8 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application),
     }
 
     fun connect() {
-        val url = prefs.serverUrl
+        val localUrl = prefs.serverUrl
+        val extUrl = prefs.externalUrl
         val token = prefs.bridgeToken
         if (token.isBlank()) {
             _ui.update {
@@ -122,23 +126,26 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application),
             }
             return
         }
-        _ui.update { it.copy(voiceState = "connecting", detail = "Verbinde mit $url…") }
-        wsClient.connect(url, token)
+        _ui.update { it.copy(voiceState = "connecting", detail = "Verbinde mit J.A.R.V.I.S.…") }
+        wsClient.connectWithFailover(localUrl, extUrl, token)
     }
 
     fun saveSettings(
         serverUrl: String,
+        externalUrl: String,
         bridgeToken: String,
         wakeThreshold: Float,
         preferFallback: Boolean
     ) {
         prefs.serverUrl = serverUrl
+        prefs.externalUrl = externalUrl
         prefs.bridgeToken = bridgeToken
         prefs.wakeWordThreshold = wakeThreshold
         prefs.preferFallbackMode = preferFallback
         _ui.update {
             it.copy(
                 serverUrl = prefs.serverUrl,
+                externalUrl = prefs.externalUrl,
                 bridgeToken = prefs.bridgeToken,
                 wakeThreshold = prefs.wakeWordThreshold,
                 preferFallback = prefs.preferFallbackMode
@@ -262,15 +269,16 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application),
 
     // --- JarvisSocketListener ---
 
-    override fun onConnected() {
+    override fun onConnected(routeLabel: String) {
         _ui.update {
             it.copy(
                 connected = true,
+                routeLabel = routeLabel,
                 voiceState = "idle",
-                detail = "Mit J.A.R.V.I.S. verbunden"
+                detail = "Mit J.A.R.V.I.S. verbunden ($routeLabel)"
             )
         }
-        appendFeed("system", "SYSTEM", "Verbindung zur Voice-Bridge hergestellt.")
+        appendFeed("system", "SYSTEM", "Verbindung zur Voice-Bridge hergestellt ($routeLabel).")
         if (pendingAutoStartLive) {
             pendingAutoStartLive = false
             startVoiceSession()

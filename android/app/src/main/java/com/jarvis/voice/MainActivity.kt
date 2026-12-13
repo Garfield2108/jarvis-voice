@@ -214,7 +214,7 @@ private fun JarvisHudScreen(vm: JarvisViewModel) {
         SettingsSheet(
             state = state,
             onDismiss = { showSettings = false },
-            onSave = { url, tok, thr, fb -> vm.saveSettings(url, tok, thr, fb) }
+            onSave = { url, ext, tok, thr, fb -> vm.saveSettings(url, ext, tok, thr, fb) }
         )
     }
 }
@@ -246,7 +246,12 @@ private fun TopHudBar(
                 letterSpacing = 4.sp
             )
             Text(
-                text = if (state.connected) "ONLINE · ${state.model.ifBlank { state.mode.uppercase() }}" else "OFFLINE",
+                text = if (state.connected) {
+                    val route = state.routeLabel.ifBlank { "ONLINE" }
+                    "$route · ${state.model.ifBlank { state.mode.uppercase() }}"
+                } else {
+                    "OFFLINE"
+                },
                 color = if (state.connected) Color(0xFF10B981) else Color(0xFFEF4444),
                 fontSize = 10.sp,
                 letterSpacing = 1.5.sp
