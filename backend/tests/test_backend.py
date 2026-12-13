@@ -99,3 +99,49 @@ async def test_agy_bridge_conversation_persistence(tmp_path: Path) -> None:
     assert bridge.conversation_id == "conv-1234"
     bridge.reset_conversation()
     assert bridge.conversation_id == ""
+
+
+def test_one_time_setup_flow_and_self_lock(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    env_file = tmp_path / "jarvis_voice.env"
+    env_file.write_text("GEMINI_API_KEY=\nJARVIS_BRIDGE_TOKEN=tok-abc\n", encoding="utf-8")
+    monkeypatch.setenv("JARVIS_ENV_FILE", str(env_file))
+
+    cfg = Settings(
+        GEMINI_API_KEY="",
+        JARVIS_BRIDGE_TOKEN="tok-abc",
+        JARVIS_MONTHLY_BUDGET_USD=8.50,
+        JARVIS_DATA_DIR=tmp_path,
+    )
+    app = create_app(cfg)
+    client = TestClient(app)
+
+    # Locked when no setup_code.txt exists
+    assert client.get("/setup").status_code == 403
+
+    # Arm one-time setup code
+    (tmp_path / "setup_code.txt").write_text("STARK-9942", encoding="utf-8")
+    assert client.get("/setup").status_code == 200
+    assert client.post("/api/setup/unlock", json={"code": "WRONG"}).status_code == 401
+
+    unlocked = client.post("/api/setup/unlock", json={"code": "STARK-9942"})
+    assert unlocked.status_code == 200
+    assert unlocked.json()["bridge_token"] == "tok-abc"
+
+    saved = client.post(
+        "/api/setup/save",
+        json={
+            "code": "STARK-9942",
+            "gemini_api_key": "AIzaSyExampleKey123456789",
+            "monthly_budget_usd": 7.50,
+        },
+    )
+    assert saved.status_code == 200
+    assert saved.json()["live_ready"] is True
+    assert client.get("/health").json()["live_ready"] is True
+
+    # Self-locked immediately after save!
+    assert client.get("/setup").status_code == 403
+    assert client.post("/api/setup/unlock", json={"code": "STARK-9942"}).status_code == 403
+    assert (env_file.stat().st_mode & 0o777) == 0o600
+    assert "AIzaSyExampleKey123456789" in env_file.read_text(encoding="utf-8")
+

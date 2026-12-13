@@ -60,6 +60,43 @@ class Settings(BaseSettings):
     def has_gemini_key(self) -> bool:
         return bool(self.gemini_api_key.strip())
 
+    @property
+    def target_env_file(self) -> Path:
+        custom_env = os.environ.get("JARVIS_ENV_FILE")
+        if custom_env:
+            return Path(custom_env)
+        return Path.home() / ".gemini" / "jarvis_voice.env"
+
+
+def update_env_file(env_path: Path, updates: dict[str, str]) -> None:
+    """Update key=value entries in an env file atomically and enforce chmod 0600."""
+    env_path.parent.mkdir(parents=True, exist_ok=True)
+    lines: list[str] = []
+    if env_path.is_file():
+        lines = env_path.read_text(encoding="utf-8").splitlines()
+
+    remaining = dict(updates)
+    new_lines: list[str] = []
+    for line in lines:
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#") or "=" not in line:
+            new_lines.append(line)
+            continue
+        key = line.split("=", 1)[0].strip()
+        if key in remaining:
+            new_lines.append(f"{key}={remaining.pop(key)}")
+        else:
+            new_lines.append(line)
+
+    for key, val in remaining.items():
+        new_lines.append(f"{key}={val}")
+
+    tmp_path = env_path.with_suffix(".env.tmp")
+    tmp_path.write_text("\n".join(new_lines) + "\n", encoding="utf-8")
+    os.chmod(tmp_path, 0o600)
+    os.replace(tmp_path, env_path)
+    os.chmod(env_path, 0o600)
+
 
 def load_settings() -> Settings:
     # Support dynamic env path override for tests

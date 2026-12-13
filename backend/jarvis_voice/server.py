@@ -11,11 +11,12 @@ from typing import Optional
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Query, WebSocket, WebSocketDisconnect
 from fastapi.responses import HTMLResponse
+from pydantic import BaseModel
 
 from . import __version__
 from .agy_bridge import AgyBridge
 from .budget_guard import BudgetGuard
-from .config import Settings, load_settings
+from .config import Settings, load_settings, update_env_file
 from .gemini_live import GeminiLiveSession
 from .protocol import (
     ApprovalRequestEvent,
@@ -34,6 +35,16 @@ logging.basicConfig(
 logger = logging.getLogger("jarvis.server")
 
 WEB_DIR = Path(__file__).resolve().parent.parent / "web"
+
+
+class SetupUnlockBody(BaseModel):
+    code: str
+
+
+class SetupSaveBody(BaseModel):
+    code: str
+    gemini_api_key: str
+    monthly_budget_usd: Optional[float] = None
 
 
 def _token_matches(expected: str, supplied: Optional[str]) -> bool:
@@ -106,6 +117,69 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
         if not index_path.is_file():
             return HTMLResponse("<h1>J.A.R.V.I.S. Voice Bridge</h1><p>HUD missing.</p>")
         return HTMLResponse(index_path.read_text(encoding="utf-8"))
+
+    # --- One-time PIN-protected mobile setup workbench ---
+    setup_code_file = cfg.data_dir / "setup_code.txt"
+
+    def _verify_setup_code(supplied: str) -> None:
+        if not setup_code_file.is_file():
+            raise HTTPException(
+                status_code=403,
+                detail="Setup ist gesperrt (bereits abgeschlossen oder nicht aktiviert).",
+            )
+        expected = setup_code_file.read_text(encoding="utf-8").strip()
+        if not _token_matches(expected, supplied):
+            raise HTTPException(status_code=401, detail="Ungültiger Setup-Code.")
+
+    @app.get("/setup", response_class=HTMLResponse)
+    async def setup_page() -> HTMLResponse:
+        if not setup_code_file.is_file():
+            return HTMLResponse(
+                "<body style='background:#050a14;color:#e2e8f0;font-family:sans-serif;padding:24px'>"
+                "<h2>J.A.R.V.I.S. Setup abgeschlossen</h2>"
+                "<p>Die Einmal-Einrichtung ist bereits gesperrt.</p></body>",
+                status_code=403,
+            )
+        setup_path = WEB_DIR / "setup.html"
+        return HTMLResponse(setup_path.read_text(encoding="utf-8"))
+
+    @app.post("/api/setup/unlock")
+    async def setup_unlock(body: SetupUnlockBody) -> dict:
+        _verify_setup_code(body.code)
+        return {
+            "ok": True,
+            "bridge_token": cfg.bridge_token,
+            "monthly_budget_usd": budget_guard.monthly_budget_usd,
+            "live_ready": cfg.has_gemini_key,
+        }
+
+    @app.post("/api/setup/save")
+    async def setup_save(body: SetupSaveBody) -> dict:
+        _verify_setup_code(body.code)
+        api_key = body.gemini_api_key.strip()
+        if len(api_key) < 10:
+            raise HTTPException(status_code=400, detail="API-Key sieht ungültig aus.")
+
+        updates = {"GEMINI_API_KEY": api_key}
+        if body.monthly_budget_usd is not None and body.monthly_budget_usd > 0:
+            limit = round(float(body.monthly_budget_usd), 2)
+            updates["JARVIS_MONTHLY_BUDGET_USD"] = f"{limit:.2f}"
+            cfg.monthly_budget_usd = limit
+            budget_guard.monthly_budget_usd = limit
+
+        update_env_file(cfg.target_env_file, updates)
+        cfg.gemini_api_key = api_key
+
+        # Self-lock immediately after successful setup
+        if setup_code_file.is_file():
+            setup_code_file.unlink()
+
+        logger.info("One-time setup completed and locked; Gemini Live key configured.")
+        return {
+            "ok": True,
+            "live_ready": cfg.has_gemini_key,
+            "monthly_budget_usd": budget_guard.monthly_budget_usd,
+        }
 
     @app.websocket("/ws")
     async def voice_ws(ws: WebSocket, token: Optional[str] = Query(default=None)) -> None:

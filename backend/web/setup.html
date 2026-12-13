@@ -1,0 +1,192 @@
+<!DOCTYPE html>
+<html lang="de">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>J.A.R.V.I.S. // Setup-Workbench</title>
+  <style>
+    :root {
+      --bg: #050a14;
+      --panel: #0b1426;
+      --border: #17335c;
+      --cyan: #22d3ee;
+      --green: #10b981;
+      --amber: #f59e0b;
+      --red: #ef4444;
+      --text: #e2e8f0;
+      --muted: #8aa2c8;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0; font-family: system-ui, -apple-system, Segoe UI, Roboto, sans-serif;
+      background: radial-gradient(circle at 30% 20%, #0d1f3d, var(--bg) 75%);
+      color: var(--text); min-height: 100vh; padding: 18px;
+      display: flex; align-items: center; justify-content: center;
+    }
+    .wrap { width: 100%; max-width: 520px; display: flex; flex-direction: column; gap: 14px; }
+    .card {
+      background: rgba(11, 20, 38, 0.94); border: 1px solid var(--border);
+      border-radius: 18px; padding: 20px; display: flex; flex-direction: column; gap: 14px;
+      box-shadow: 0 12px 40px rgba(0, 0, 0, 0.45);
+    }
+    .brand { font-weight: 800; letter-spacing: 0.24em; color: var(--cyan); font-size: 1.05rem; }
+    .sub { color: var(--muted); font-size: 0.88rem; line-height: 1.45; }
+    label { font-size: 0.8rem; color: var(--muted); font-weight: 600; letter-spacing: 0.06em; text-transform: uppercase; }
+    input {
+      width: 100%; border-radius: 12px; border: 1px solid var(--border);
+      background: #060f20; color: var(--text); padding: 12px 14px; font-size: 0.96rem;
+      margin-top: 6px;
+    }
+    input:focus { outline: none; border-color: var(--cyan); }
+    button {
+      border-radius: 12px; border: 1px solid var(--cyan); background: #0e3a53;
+      color: #e0f9ff; padding: 12px 16px; font-size: 0.95rem; font-weight: 700;
+      cursor: pointer; width: 100%;
+    }
+    button.secondary { background: #071326; border-color: var(--border); color: var(--text); }
+    button.success { background: #065f46; border-color: var(--green); color: #ecfdf5; }
+    .row { display: flex; gap: 8px; align-items: center; }
+    .box {
+      background: #061022; border: 1px solid var(--border); border-radius: 12px;
+      padding: 12px; font-family: ui-monospace, monospace; font-size: 0.84rem;
+      word-break: break-all; color: var(--cyan);
+    }
+    .msg { padding: 11px 13px; border-radius: 12px; font-size: 0.9rem; display: none; }
+    .msg.ok { display: block; background: rgba(16,185,129,0.14); border: 1px solid var(--green); color: #d1fae5; }
+    .msg.err { display: block; background: rgba(239,68,68,0.14); border: 1px solid var(--red); color: #fee2e2; }
+    a { color: var(--cyan); }
+    .hidden { display: none; }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <div class="card">
+      <div class="brand">J.A.R.V.I.S. // SETUP</div>
+      <div class="sub">
+        Sichere Einmal-Einrichtung für <code>~/.gemini/jarvis_voice.env</code> auf <code>192.168.0.8</code>.
+        Nach dem Speichern sperrt sich diese Seite automatisch.
+      </div>
+
+      <div id="statusMsg" class="msg"></div>
+
+      <!-- Schritt 1: Einmal-Code -->
+      <div id="unlockStep">
+        <label for="setupCode">Einmal-Setup-Code (aus dem Chat)</label>
+        <input id="setupCode" type="text" autocomplete="off" placeholder="z. B. STARK-XXXX" />
+        <div style="height:10px;"></div>
+        <button id="unlockBtn">Setup entsperren</button>
+      </div>
+
+      <!-- Schritt 2: Key & Token -->
+      <div id="formStep" class="hidden" style="display:none; flex-direction:column; gap:14px;">
+        <div class="sub">
+          1. Erstelle in Google AI Studio einen kostenlosen Key (neues Projekt <strong>Jarvis</strong>, <em>Kostenlose Stufe</em>):<br />
+          <a href="https://aistudio.google.com/apikey" target="_blank" rel="noopener">→ Google AI Studio: API-Schlüssel öffnen</a>
+        </div>
+
+        <div>
+          <label for="apiKey">Gemini API-Key (kostenlose Stufe)</label>
+          <input id="apiKey" type="password" autocomplete="off" placeholder="AIza..." />
+        </div>
+
+        <div>
+          <label>Dein Bridge Bearer Token (für die Android-App)</label>
+          <div class="box" id="bridgeTokenBox">Wird geladen…</div>
+          <div style="height:8px;"></div>
+          <div class="row">
+            <button id="copyTokenBtn" class="secondary" type="button">Token kopieren</button>
+            <button id="copyUrlBtn" class="secondary" type="button">WS-URL kopieren</button>
+          </div>
+          <div class="sub" style="margin-top:6px; font-size:0.8rem;">
+            In der Android-App oben rechts auf das <strong>Zahnrad</strong> tippen, Token einfügen und speichern.
+          </div>
+        </div>
+
+        <div>
+          <label for="budgetLimit">Harter Monatsdeckel (USD, Sicherheits-Cap)</label>
+          <input id="budgetLimit" type="number" step="0.50" min="1.00" value="8.50" />
+        </div>
+
+        <button id="saveBtn" class="success" type="button">Speichern &amp; J.A.R.V.I.S. aktivieren</button>
+      </div>
+    </div>
+  </div>
+
+<script>
+const statusMsg = document.getElementById('statusMsg');
+const unlockStep = document.getElementById('unlockStep');
+const formStep = document.getElementById('formStep');
+const setupCodeEl = document.getElementById('setupCode');
+const apiKeyEl = document.getElementById('apiKey');
+const bridgeTokenBox = document.getElementById('bridgeTokenBox');
+const budgetLimitEl = document.getElementById('budgetLimit');
+
+let unlockedCode = '';
+let currentBridgeToken = '';
+
+function showMsg(kind, text) {
+  statusMsg.className = 'msg ' + kind;
+  statusMsg.textContent = text;
+}
+
+async function unlock() {
+  const code = setupCodeEl.value.trim();
+  if (!code) return showMsg('err', 'Bitte Setup-Code eingeben.');
+  try {
+    const res = await fetch('/api/setup/unlock', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ code })
+    });
+    const data = await res.json();
+    if (!res.ok) return showMsg('err', data.detail || 'Code ungültig oder Setup gesperrt.');
+    unlockedCode = code;
+    currentBridgeToken = data.bridge_token;
+    bridgeTokenBox.textContent = currentBridgeToken;
+    budgetLimitEl.value = Number(data.monthly_budget_usd || 8.50).toFixed(2);
+    unlockStep.style.display = 'none';
+    formStep.style.display = 'flex';
+    showMsg('ok', 'Entsperrt! Kopiere zuerst den Bridge Token für deine App und trage dann deinen Gemini API-Key ein.');
+  } catch (e) {
+    showMsg('err', 'Netzwerkfehler: ' + e.message);
+  }
+}
+
+async function save() {
+  const apiKey = apiKeyEl.value.trim();
+  const limit = parseFloat(budgetLimitEl.value || '8.50');
+  if (!apiKey) return showMsg('err', 'Bitte deinen Gemini API-Key eingeben.');
+  try {
+    const res = await fetch('/api/setup/save', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        code: unlockedCode,
+        gemini_api_key: apiKey,
+        monthly_budget_usd: limit
+      })
+    });
+    const data = await res.json();
+    if (!res.ok) return showMsg('err', data.detail || 'Speichern fehlgeschlagen.');
+    apiKeyEl.value = '';
+    document.getElementById('saveBtn').disabled = true;
+    showMsg('ok', 'Gespeichert & live aktiv! Setup ist jetzt automatisch gesperrt. Du kannst jetzt die J.A.R.V.I.S.-App öffnen und lostesten!');
+  } catch (e) {
+    showMsg('err', 'Fehler beim Speichern: ' + e.message);
+  }
+}
+
+document.getElementById('unlockBtn').onclick = unlock;
+document.getElementById('saveBtn').onclick = save;
+document.getElementById('copyTokenBtn').onclick = async () => {
+  if (!currentBridgeToken) return;
+  await navigator.clipboard.writeText(currentBridgeToken);
+  showMsg('ok', 'Bridge Token in die Zwischenablage kopiert!');
+};
+document.getElementById('copyUrlBtn').onclick = async () => {
+  await navigator.clipboard.writeText('ws://192.168.0.8:8765/ws');
+  showMsg('ok', 'WebSocket-URL ws://192.168.0.8:8765/ws kopiert!');
+};
+</script>
+</body>
+</html>
