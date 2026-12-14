@@ -228,6 +228,16 @@ def test_capecoral_ha_is_strictly_read_only() -> None:
     assert _f_to_c(88) == 31.1
 
 
+def test_bilingual_synonym_expansion() -> None:
+    from jarvis_voice.ha_fast import expand_term_synonyms
+
+    assert "q8" in expand_term_synonyms("Audi")
+    assert "range" in expand_term_synonyms("Reichweite")
+    assert "state_of_charge" in expand_term_synonyms("Ladestand")
+    assert "vacuum" in expand_term_synonyms("Staubsauger")
+
+
+
 
 
 

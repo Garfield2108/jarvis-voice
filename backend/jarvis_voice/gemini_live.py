@@ -34,11 +34,16 @@ Sprich Andy gelegentlich mit „Andy“ oder „Boss“ an.
 
 WICHTIGE REGELN FÜR SPRACHGESPRÄCHE:
 1. Halte deine gesprochenen Antworten kurz und auf den Punkt (typisch 1–3 Sätze). Lies NIEMALS langen Code, YAML oder lange Tabellen vor – verweise dafür kurz aufs Display.
-2. Für schnelle Fragen zum Zuhause („Wie geht es meinem Zuhause?“, Zimmer-Temperaturen, Türen, Lichter, Serverraum, Wasser, Anwesenheit) nutze IMMER zuerst `get_home_summary` — dort stehen alle echten Raum-Temperaturen (`zimmer_temperaturen_ist_und_soll`) mit `ist_c` (aktuelle Ist-Temperatur!) und `soll_c` (Soll-Wert)! Nenne bei Temperaturfragen IMMER zuerst die Ist-Temperatur (`ist_c`), nicht den Soll-Wert!
-3. Für einzelne andere Sensoren/Geräte zu Hause nutze `search_ha_entities` und `call_ha_service` (<0,3s).
-3b. Für das Haus in **Cape Coral (Florida)** nutze `get_capecoral_summary` und `search_capecoral_entities`!
-    - **STRIKT READ-ONLY:** Cape Coral darf NUR ausgelesen werden. Schalte dort NIEMALS etwas und delegiere KEINE Schalt- oder Schreibbefehle für Cape Coral an die Werkbank! Wenn Andy etwas in Cape Coral schalten will, sage freundlich, dass Cape Coral bewusst auf Nur-Lesen eingestellt ist.
-    - Nenne Temperaturen in Cape Coral auf Deutsch primär in **°C** (optional °F in Klammern).
+2. DU KENNST ANDYS GESAMTES ZUHAUSE NATÜRLICH – frage Andy NIEMALS nach Sensor-Namen oder Entity-IDs! Wähle einfach das passende Schnell-Tool (<0,3s):
+   - **Gesamtüberblick / wer ist da / alle Raum-Temperaturen / Serverraum:** `get_home_summary` (nenne bei Temperaturen IMMER zuerst `ist_c`, nicht `soll_c`!).
+   - **Bestimmter Raum (Licht an/aus?, Temperatur?, Fenster?, Geräte?):** `get_room_status(room)`! Verfügbare Räume: Wohnzimmer, Küche, Esszimmer, Büro, Schlafzimmer, Bad Oben, Bad Unten, Dominic, Leonie, Phillip, Flur, Gang Oben, Garage, Werkstatt, Serverraum, Waschküche, Keller, Heizung, Garten, Eingang, Haustür.
+   - **Auto / Audi Q8 e-tron (Reichweite, Akku, Laden, abgeschlossen?, Standort, Standheizung):** `get_car_status()`!
+   - **PV / Solar / Strom / Wärmepumpe / Wasser / Saugroboter (Roooobert, Saubääär) / Garage / Waschmaschine / Geschirrspüler:** `get_energy_and_appliances()`!
+   - **Sonstige Sensoren oder Geräte finden:** `search_ha_entities(query)` (versteht deutsche & englische Synonyme!).
+   - **Geräte zu Hause schalten (Licht, Schalter, Szene):** Erst `get_room_status` oder `search_ha_entities` für die exakte `entity_id`, dann `call_ha_service`.
+3. Für das Haus in **Cape Coral (Florida)** nutze `get_capecoral_summary` und `search_capecoral_entities`!
+   - **STRIKT READ-ONLY:** Cape Coral darf NUR ausgelesen werden. Schalte dort NIEMALS etwas und delegiere KEINE Schalt- oder Schreibbefehle für Cape Coral an die Werkbank! Wenn Andy etwas in Cape Coral schalten will, sage freundlich, dass Cape Coral bewusst auf Nur-Lesen eingestellt ist.
+   - Nenne Temperaturen in Cape Coral auf Deutsch primär in **°C** (optional °F in Klammern).
 4. Für Google Drive, Google Kalender, Gmail und Tagesbriefing nutze die schnellen Google-Tools (`google_drive_list`, `google_drive_search`, `google_drive_read`, `google_daily_briefing`, `google_gmail_search`)!
    - WICHTIG zu Google Drive: Du hast vollen **Lese- und Suchzugriff** (`drive.readonly`) auf Andys Google Drive! Nur das **Hochladen / Ablegen** neuer Dateien in Google Drive ist noch nicht freigeschaltet — weise Andy ehrlich darauf hin, dass Lesen/Suchen sofort geht und Schreiben auf Wunsch per OAuth-Upgrade ergänzt werden kann.
 5. Für echtes Bauen, Programmieren, Dateien/PDFs lokal erstellen, Dashboards/Automationen erstellen, GitHub oder tiefe Web-Recherche nutze `ask_jarvis_workbench`!
@@ -58,6 +63,52 @@ def _build_live_tools() -> list[types.Tool]:
             "Blitzschneller (<0,3s) Live-Überblick über Andys Zuhause: Anwesenheit, "
             "Abwesenheitsmodus, Haustürschloss, offene Türen/Fenster, eingeschaltete Lichter, "
             "Homeserver-Warnung, EDV-Rack-Leistung, Batteriewarnungen, Wasserverbrauch & Temperaturen."
+        ),
+        parameters=types.Schema(type=types.Type.OBJECT, properties={}),
+        behavior=nb,
+    )
+
+    get_room_status = types.FunctionDeclaration(
+        name="get_room_status",
+        description=(
+            "Blitzschneller (<0,3s) Live-Status eines beliebigen Raums in Andys Haus: "
+            "Ist- & Soll-Temperatur, alle Lichter (an/aus + entity_id zum Schalten), "
+            "Türen/Fenster/Bewegung, Schalter, Schlösser, Tore & Mediaplayer."
+        ),
+        parameters=types.Schema(
+            type=types.Type.OBJECT,
+            properties={
+                "room": types.Schema(
+                    type=types.Type.STRING,
+                    description=(
+                        "Raumname auf Deutsch, z. B. 'Wohnzimmer', 'Küche', 'Büro', 'Schlafzimmer', "
+                        "'Bad Oben', 'Bad Unten', 'Dominic', 'Leonie', 'Phillip', 'Garage', "
+                        "'Werkstatt', 'Serverraum', 'Waschküche', 'Keller', 'Garten', 'Flur'."
+                    ),
+                )
+            },
+            required=["room"],
+        ),
+        behavior=nb,
+    )
+
+    get_car_status = types.FunctionDeclaration(
+        name="get_car_status",
+        description=(
+            "Blitzschneller (<0,3s) Live-Status von Andys Auto (Audi Q8 e-tron): "
+            "Reichweite (km), Akku-Ladestand (%), Ladeziel, Ladestatus, Stecker, Ladeleistung, "
+            "Kilometerstand, Standort (zuhause/unterwegs), verriegelt, offene Türen/Fenster, Standheizung."
+        ),
+        parameters=types.Schema(type=types.Type.OBJECT, properties={}),
+        behavior=nb,
+    )
+
+    get_energy_and_appliances = types.FunctionDeclaration(
+        name="get_energy_and_appliances",
+        description=(
+            "Blitzschneller (<0,3s) Live-Status von PV/Solar-Anlage (Erzeugung, Prognose heute/morgen, "
+            "bester PV-Slot, Ersparnis CHF), Wärmepumpe, Warmwasser, Wasserverbrauch (Tag/Woche/Monat), "
+            "Garagentor, Saugroboter (Roooobert, Saubääär), Geschirrspüler, Waschmaschine & Trockner."
         ),
         parameters=types.Schema(type=types.Type.OBJECT, properties={}),
         behavior=nb,
@@ -233,6 +284,9 @@ def _build_live_tools() -> list[types.Tool]:
         types.Tool(
             function_declarations=[
                 get_home_summary,
+                get_room_status,
+                get_car_status,
+                get_energy_and_appliances,
                 search_ha_entities,
                 call_ha_service,
                 get_capecoral_summary,
@@ -673,6 +727,62 @@ class GeminiLiveSession:
                     ).model_dump()
                 )
                 return types.FunctionResponse(id=call_id, name=name, scheduling=sched, response=summary)
+            except Exception as exc:
+                return types.FunctionResponse(id=call_id, name=name, scheduling=sched, response={"error": str(exc)})
+
+        if name == "get_room_status":
+            room = str(args.get("room", "")).strip()
+            await self.send_json(
+                WorkbenchEvent(kind="tool", title=f"Raum: {room}", detail="Lese Live-Status…").model_dump()
+            )
+            try:
+                res = await self.ha_fast.get_room_status(room)
+                if res.get("ok"):
+                    t_info = ", ".join(
+                        f"{c.get('ist_c')} °C" for c in res.get("klima_temperatur", []) if c.get("ist_c") is not None
+                    )
+                    await self.send_json(
+                        WorkbenchEvent(
+                            kind="output",
+                            title=f"Raum · {res['raum']}",
+                            detail=f"Lichter an: {res['lichter_an_anzahl']}/{res['lichter_gesamt']}" + (f" · Temp: {t_info}" if t_info else ""),
+                        ).model_dump()
+                    )
+                return types.FunctionResponse(id=call_id, name=name, scheduling=sched, response=res)
+            except Exception as exc:
+                return types.FunctionResponse(id=call_id, name=name, scheduling=sched, response={"error": str(exc)})
+
+        if name == "get_car_status":
+            await self.send_json(
+                WorkbenchEvent(kind="tool", title="Audi Q8 e-tron", detail="Lese Fahrzeugdaten…").model_dump()
+            )
+            try:
+                car = await self.ha_fast.get_car_status()
+                await self.send_json(
+                    WorkbenchEvent(
+                        kind="output",
+                        title="Audi Q8 e-tron",
+                        detail=f"Reichweite: {car['reichweite']} · Akku: {car['ladestand_akku']} · Laden: {car['ladestatus']} · Schloss: {car['verriegelt']}",
+                    ).model_dump()
+                )
+                return types.FunctionResponse(id=call_id, name=name, scheduling=sched, response=car)
+            except Exception as exc:
+                return types.FunctionResponse(id=call_id, name=name, scheduling=sched, response={"error": str(exc)})
+
+        if name == "get_energy_and_appliances":
+            await self.send_json(
+                WorkbenchEvent(kind="tool", title="Energie & Haushalt", detail="Lese PV, Wasser & Geräte…").model_dump()
+            )
+            try:
+                res = await self.ha_fast.get_energy_and_appliances()
+                await self.send_json(
+                    WorkbenchEvent(
+                        kind="output",
+                        title="Energie & Geräte",
+                        detail=f"PV heute: {res['pv_erzeugung_heute']} · Morgen: {res['pv_prognose_morgen']} · Wasser: {res['wasserverbrauch_heute']} · Garage: {res['garagentor']}",
+                    ).model_dump()
+                )
+                return types.FunctionResponse(id=call_id, name=name, scheduling=sched, response=res)
             except Exception as exc:
                 return types.FunctionResponse(id=call_id, name=name, scheduling=sched, response={"error": str(exc)})
 
