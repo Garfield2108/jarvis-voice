@@ -196,5 +196,30 @@ def test_budget_guard_cumulative_delta_no_double_counting(tmp_path: Path) -> Non
     assert s2.spent_usd < 0.05
 
 
+def test_file_share_store_blocks_secrets_and_serves_pdf(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from jarvis_voice.shares import FileShareStore, is_safe_shareable_file
+
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    pdf = tmp_path / "report.pdf"
+    pdf.write_bytes(b"%PDF-1.4 test")
+    secret_env = tmp_path / ".gemini" / "jarvis_voice.env"
+    secret_env.parent.mkdir(parents=True)
+    secret_env.write_text("SECRET=1", encoding="utf-8")
+    secret_txt = tmp_path / "my_secret_token.txt"
+    secret_txt.write_text("nope", encoding="utf-8")
+
+    assert is_safe_shareable_file(pdf) is True
+    assert is_safe_shareable_file(secret_env) is False
+    assert is_safe_shareable_file(secret_txt) is False
+
+    store = FileShareStore(tmp_path / "shares.json", "https://jarvis-voice.tail67be4e.ts.net")
+    info = store.register(pdf)
+    assert info is not None
+    assert info["url"].startswith("https://jarvis-voice.tail67be4e.ts.net/dl/")
+    assert store.lookup(info["share_id"], "report.pdf") is not None
+    assert store.register(secret_env) is None
+
+
+
 
 

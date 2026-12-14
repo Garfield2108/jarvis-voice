@@ -7,11 +7,12 @@ import json
 import logging
 import re
 import uuid
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Awaitable, Callable, Optional
 
-from .protocol import ApprovalRequestEvent, WorkbenchEvent
+from .protocol import ApprovalRequestEvent, FileReadyEvent, WorkbenchEvent
+from .shares import FileShareStore, extract_shareable_files
 
 logger = logging.getLogger("jarvis.agy_bridge")
 
@@ -85,6 +86,7 @@ class AgyResult:
     spoken_summary: str
     conversation_id: str
     error: str = ""
+    shared_files: list[dict] = field(default_factory=list)
 
 
 class AgyBridge:
@@ -96,11 +98,13 @@ class AgyBridge:
         cwd: str,
         data_dir: Path,
         timeout_sec: int = 300,
+        share_store: Optional[FileShareStore] = None,
     ) -> None:
         self.agy_bin = agy_bin
         self.cwd = cwd
         self.data_dir = data_dir
         self.timeout_sec = timeout_sec
+        self.share_store = share_store
         self.conv_file = data_dir / "conversation_id.txt"
         self.data_dir.mkdir(parents=True, exist_ok=True)
         self._run_lock = asyncio.Lock()
@@ -162,6 +166,7 @@ class AgyBridge:
         task: str,
         emit_workbench: Callable[[WorkbenchEvent], Awaitable[None]],
         emit_approval: Optional[Callable[[ApprovalRequestEvent], Awaitable[None]]] = None,
+        emit_file: Optional[Callable[[FileReadyEvent], Awaitable[None]]] = None,
         force_approval: bool = False,
         approval_reason: str = "",
     ) -> AgyResult:
@@ -328,6 +333,22 @@ class AgyBridge:
                 )
 
             summary = summarize_for_speech(final_response)
+            shared_files: list[dict] = []
+            if self.share_store is not None:
+                for doc_path in extract_shareable_files(final_response):
+                    info = self.share_store.register(doc_path)
+                    if info:
+                        shared_files.append(info)
+                        if emit_file is not None:
+                            await emit_file(
+                                FileReadyEvent(
+                                    filename=info["filename"],
+                                    url=info["url"],
+                                    size_bytes=info["size_bytes"],
+                                    media_type=info["media_type"],
+                                )
+                            )
+
             ev = WorkbenchEvent(
                 kind="output",
                 title="Ergebnis",
@@ -340,6 +361,7 @@ class AgyBridge:
                     "task": task,
                     "response": final_response,
                     "conversation_id": new_conv_id,
+                    "files": shared_files,
                 }
             )
             return AgyResult(
@@ -347,4 +369,5 @@ class AgyBridge:
                 response_text=final_response,
                 spoken_summary=summary,
                 conversation_id=new_conv_id,
+                shared_files=shared_files,
             )

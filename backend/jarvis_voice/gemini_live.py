@@ -19,6 +19,7 @@ from .protocol import (
     ApprovalRequestEvent,
     AudioInterruptEvent,
     BudgetSnapshot,
+    FileReadyEvent,
     StatusEvent,
     TranscriptEvent,
     WorkbenchEvent,
@@ -800,10 +801,14 @@ class GeminiLiveSession:
             async def _emit_approval(ev: ApprovalRequestEvent) -> None:
                 await self.send_json(ev.model_dump())
 
+            async def _emit_file(ev: FileReadyEvent) -> None:
+                await self.send_json(ev.model_dump())
+
             result = await self.agy_bridge.run_task(
                 task=task,
                 emit_workbench=_emit_wb,
                 emit_approval=_emit_approval,
+                emit_file=_emit_file,
                 force_approval=requires_approval,
                 approval_reason=approval_reason,
             )
@@ -816,6 +821,10 @@ class GeminiLiveSession:
                     "ok": result.ok,
                     "spoken_summary": result.spoken_summary,
                     "conversation_id": result.conversation_id,
+                    "downloadable_files": [
+                        {"filename": f["filename"], "url": f["url"]}
+                        for f in result.shared_files
+                    ],
                     "error": result.error,
                 },
             )

@@ -1,5 +1,7 @@
 package com.jarvis.voice.ui
 
+import android.content.Intent
+import android.net.Uri
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
@@ -19,6 +21,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.Send
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.Download
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
@@ -37,6 +40,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
@@ -203,8 +207,9 @@ private fun ApprovalBanner(
 
 @Composable
 private fun FeedCard(item: FeedItem) {
+    val context = LocalContext.current
     val accent = when (item.kind) {
-        "user" -> Color(0xFF10B981)
+        "user", "file" -> Color(0xFF10B981)
         "assistant" -> Color(0xFF22D3EE)
         "tool" -> Color(0xFFF59E0B)
         "error" -> Color(0xFFEF4444)
@@ -216,7 +221,7 @@ private fun FeedCard(item: FeedItem) {
         modifier = Modifier.fillMaxWidth(),
         shape = RoundedCornerShape(12.dp),
         colors = CardDefaults.cardColors(containerColor = Color(0xFF071021)),
-        border = BorderStroke(1.dp, accent.copy(alpha = 0.35f))
+        border = BorderStroke(1.dp, accent.copy(alpha = 0.45f))
     ) {
         Column(modifier = Modifier.padding(10.dp)) {
             Text(
@@ -234,6 +239,20 @@ private fun FeedCard(item: FeedItem) {
                     fontSize = if (item.kind == "tool") 12.sp else 13.sp,
                     fontFamily = if (item.kind == "tool" || item.kind == "output") FontFamily.Monospace else FontFamily.Default
                 )
+            }
+            if (!item.downloadUrl.isNullOrBlank()) {
+                Spacer(modifier = Modifier.height(8.dp))
+                Button(
+                    onClick = {
+                        val intent = Intent(Intent.ACTION_VIEW, Uri.parse(item.downloadUrl))
+                        context.startActivity(intent)
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF065F46))
+                ) {
+                    Icon(Icons.Default.Download, contentDescription = null)
+                    Spacer(Modifier.width(6.dp))
+                    Text("Herunterladen / Öffnen", fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                }
             }
         }
     }

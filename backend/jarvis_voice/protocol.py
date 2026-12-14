@@ -75,6 +75,15 @@ class FallbackSpeechEvent(BaseModel):
     text: str
 
 
+class FileReadyEvent(BaseModel):
+    type: Literal["file_ready"] = "file_ready"
+    filename: str
+    url: str
+    size_bytes: int
+    media_type: str = "application/octet-stream"
+    timestamp: float = Field(default_factory=time.time)
+
+
 class PongEvent(BaseModel):
     type: Literal["pong"] = "pong"
     timestamp: float = Field(default_factory=time.time)

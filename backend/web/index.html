@@ -270,6 +270,23 @@ function connect() {
       appendTranscript(msg.role, msg.text, !!msg.final);
     } else if (msg.type === 'workbench_event') {
       addLog(msg.kind === 'error' ? 'error' : 'tool', `WERKBANK · ${msg.title}`, msg.detail);
+    } else if (msg.type === 'file_ready') {
+      lastTranscriptEl = null;
+      lastTranscriptRole = null;
+      const div = document.createElement('div');
+      div.className = 'entry';
+      div.style.borderLeftColor = 'var(--green)';
+      const kb = Math.max(1, Math.round((msg.size_bytes || 0) / 1024));
+      div.innerHTML = `<div class="meta">DATEI BEREIT · ${kb} KB</div>`;
+      const a = document.createElement('a');
+      a.href = msg.url;
+      a.target = '_blank';
+      a.rel = 'noopener';
+      a.textContent = `⬇ ${msg.filename} herunterladen`;
+      a.style.cssText = 'display:inline-block;margin-top:4px;padding:8px 14px;border-radius:10px;background:#065f46;color:#ecfdf5;text-decoration:none;font-weight:700;';
+      div.appendChild(a);
+      logEl.appendChild(div);
+      logEl.scrollTop = logEl.scrollHeight;
     } else if (msg.type === 'audio_interrupt') {
       stopPlayback();
     } else if (msg.type === 'fallback_speech') {

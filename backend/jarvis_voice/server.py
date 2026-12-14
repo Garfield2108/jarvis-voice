@@ -30,11 +30,13 @@ from .protocol import (
     ApprovalRequestEvent,
     ClientControlMessage,
     FallbackSpeechEvent,
+    FileReadyEvent,
     PongEvent,
     StatusEvent,
     TranscriptEvent,
     WorkbenchEvent,
 )
+from .shares import FileShareStore
 
 logging.basicConfig(
     level=logging.INFO,
@@ -124,11 +126,16 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
         warn_threshold_pct=cfg.warn_threshold_pct,
         free_tier_mode=cfg.free_tier_mode,
     )
+    share_store = FileShareStore(
+        shares_file=cfg.data_dir / "shares.json",
+        public_base_url=cfg.public_base_url,
+    )
     agy_bridge = AgyBridge(
         agy_bin=cfg.agy_bin,
         cwd=cfg.agy_cwd,
         data_dir=cfg.data_dir,
         timeout_sec=cfg.agy_timeout_sec,
+        share_store=share_store,
     )
     ha_fast = FastHomeAssistant()
     google_fast = FastGoogleClient()
@@ -137,6 +144,7 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
     app.state.settings = cfg
     app.state.budget_guard = budget_guard
     app.state.agy_bridge = agy_bridge
+    app.state.share_store = share_store
     app.state.ha_fast = ha_fast
     app.state.google_fast = google_fast
 
@@ -210,18 +218,10 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
         }
 
     # --- Time-limited cryptographically-signed one-tap file downloads ---
-    shares_file = cfg.data_dir / "shares.json"
-
     @app.get("/dl/{share_id}/{filename}")
     async def download_shared_file(share_id: str, filename: str) -> FileResponse:
-        if not shares_file.is_file():
-            raise HTTPException(status_code=404, detail="Link abgelaufen oder ungültig")
-        try:
-            shares = json.loads(shares_file.read_text(encoding="utf-8"))
-        except Exception:
-            raise HTTPException(status_code=404, detail="Link ungültig")
-        entry = shares.get(share_id)
-        if not entry or entry.get("filename") != filename:
+        entry = share_store.lookup(share_id, filename)
+        if not entry:
             raise HTTPException(status_code=404, detail="Datei nicht gefunden")
         if time.time() > float(entry.get("expires_at", 0)):
             raise HTTPException(status_code=410, detail="Download-Link abgelaufen")
@@ -473,10 +473,14 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
             async def _emit_approval(ev: ApprovalRequestEvent) -> None:
                 await send_json_safe(ev.model_dump())
 
+            async def _emit_file(ev: FileReadyEvent) -> None:
+                await send_json_safe(ev.model_dump())
+
             res = await agy_bridge.run_task(
                 task=prompt_text,
                 emit_workbench=_emit_wb,
                 emit_approval=_emit_approval,
+                emit_file=_emit_file,
             )
             await send_json_safe(
                 TranscriptEvent(role="assistant", text=res.spoken_summary, final=True).model_dump()

@@ -34,9 +34,10 @@ data class BudgetUi(
 
 data class FeedItem(
     val id: Long = System.nanoTime(),
-    val kind: String, // user, assistant, tool, output, error, system
+    val kind: String, // user, assistant, tool, output, error, system, file
     val title: String,
-    val body: String
+    val body: String,
+    val downloadUrl: String? = null
 )
 
 data class PendingApproval(
@@ -407,6 +408,20 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application),
                 )
             }
 
+            "file_ready" -> {
+                val fname = json.optString("filename", "Dokument")
+                val url = json.optString("url", "")
+                val kb = (json.optLong("size_bytes", 0L) / 1024L).coerceAtLeast(1L)
+                if (url.isNotBlank()) {
+                    appendFeed(
+                        kind = "file",
+                        title = "DATEI BEREIT · ${kb} KB",
+                        body = fname,
+                        downloadUrl = url
+                    )
+                }
+            }
+
             "approval_request" -> {
                 _ui.update {
                     it.copy(
@@ -432,9 +447,9 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application),
         }
     }
 
-    private fun appendFeed(kind: String, title: String, body: String) {
+    private fun appendFeed(kind: String, title: String, body: String, downloadUrl: String? = null) {
         _ui.update { state ->
-            val updated = (state.feed + FeedItem(kind = kind, title = title, body = body)).takeLast(80)
+            val updated = (state.feed + FeedItem(kind = kind, title = title, body = body, downloadUrl = downloadUrl)).takeLast(80)
             state.copy(feed = updated)
         }
     }

@@ -30,6 +30,10 @@ class Settings(BaseSettings):
 
     host: str = Field(default="0.0.0.0", alias="JARVIS_HOST")
     port: int = Field(default=8765, alias="JARVIS_PORT")
+    public_base_url: str = Field(
+        default="https://jarvis-voice.tail67be4e.ts.net",
+        alias="JARVIS_PUBLIC_BASE_URL",
+    )
 
     live_model: str = Field(default="gemini-4-live", alias="JARVIS_LIVE_MODEL")
     live_fallback_model: str = Field(
