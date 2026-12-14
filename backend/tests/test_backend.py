@@ -220,6 +220,15 @@ def test_file_share_store_blocks_secrets_and_serves_pdf(tmp_path: Path, monkeypa
     assert store.register(secret_env) is None
 
 
+def test_capecoral_ha_is_strictly_read_only() -> None:
+    from jarvis_voice.ha_fast import CapeCoralReadOnlyHA, _f_to_c
+
+    assert not hasattr(CapeCoralReadOnlyHA, "call_service")
+    assert _f_to_c(72) == 22.2
+    assert _f_to_c(88) == 31.1
+
+
+
 
 
 

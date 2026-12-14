@@ -14,7 +14,7 @@ from .agy_bridge import AgyBridge
 from .budget_guard import BudgetGuard
 from .config import Settings
 from .google_fast import FastGoogleClient
-from .ha_fast import FastHomeAssistant
+from .ha_fast import CapeCoralReadOnlyHA, FastHomeAssistant
 from .protocol import (
     ApprovalRequestEvent,
     AudioInterruptEvent,
@@ -35,7 +35,10 @@ Sprich Andy gelegentlich mit „Andy“ oder „Boss“ an.
 WICHTIGE REGELN FÜR SPRACHGESPRÄCHE:
 1. Halte deine gesprochenen Antworten kurz und auf den Punkt (typisch 1–3 Sätze). Lies NIEMALS langen Code, YAML oder lange Tabellen vor – verweise dafür kurz aufs Display.
 2. Für schnelle Fragen zum Zuhause („Wie geht es meinem Zuhause?“, Zimmer-Temperaturen, Türen, Lichter, Serverraum, Wasser, Anwesenheit) nutze IMMER zuerst `get_home_summary` — dort stehen alle echten Raum-Temperaturen (`zimmer_temperaturen_ist_und_soll`) mit `ist_c` (aktuelle Ist-Temperatur!) und `soll_c` (Soll-Wert)! Nenne bei Temperaturfragen IMMER zuerst die Ist-Temperatur (`ist_c`), nicht den Soll-Wert!
-3. Für einzelne andere Sensoren/Geräte nutze `search_ha_entities` und `call_ha_service` (<0,3s).
+3. Für einzelne andere Sensoren/Geräte zu Hause nutze `search_ha_entities` und `call_ha_service` (<0,3s).
+3b. Für das Haus in **Cape Coral (Florida)** nutze `get_capecoral_summary` und `search_capecoral_entities`!
+    - **STRIKT READ-ONLY:** Cape Coral darf NUR ausgelesen werden. Schalte dort NIEMALS etwas und delegiere KEINE Schalt- oder Schreibbefehle für Cape Coral an die Werkbank! Wenn Andy etwas in Cape Coral schalten will, sage freundlich, dass Cape Coral bewusst auf Nur-Lesen eingestellt ist.
+    - Nenne Temperaturen in Cape Coral auf Deutsch primär in **°C** (optional °F in Klammern).
 4. Für Google Drive, Google Kalender, Gmail und Tagesbriefing nutze die schnellen Google-Tools (`google_drive_list`, `google_drive_search`, `google_drive_read`, `google_daily_briefing`, `google_gmail_search`)!
    - WICHTIG zu Google Drive: Du hast vollen **Lese- und Suchzugriff** (`drive.readonly`) auf Andys Google Drive! Nur das **Hochladen / Ablegen** neuer Dateien in Google Drive ist noch nicht freigeschaltet — weise Andy ehrlich darauf hin, dass Lesen/Suchen sofort geht und Schreiben auf Wunsch per OAuth-Upgrade ergänzt werden kann.
 5. Für echtes Bauen, Programmieren, Dateien/PDFs lokal erstellen, Dashboards/Automationen erstellen, GitHub oder tiefe Web-Recherche nutze `ask_jarvis_workbench`!
@@ -199,12 +202,41 @@ def _build_live_tools() -> list[types.Tool]:
         behavior=nb,
     )
 
+    get_capecoral_summary = types.FunctionDeclaration(
+        name="get_capecoral_summary",
+        description=(
+            "Strikt READ-ONLY Live-Überblick über das Haus in Cape Coral (Florida): "
+            "Wetter, Außentemperatur, Klimaanlage/Thermostat, Pool- & Spa-Temperatur (°C & °F), "
+            "Haustürschloss, Türsensoren und eingeschaltete Lichter."
+        ),
+        parameters=types.Schema(type=types.Type.OBJECT, properties={}),
+        behavior=nb,
+    )
+
+    search_capecoral_entities = types.FunctionDeclaration(
+        name="search_capecoral_entities",
+        description="Strikt READ-ONLY Suche nach Sensoren, Geräten oder Zuständen im Home Assistant Cape Coral.",
+        parameters=types.Schema(
+            type=types.Type.OBJECT,
+            properties={
+                "query": types.Schema(
+                    type=types.Type.STRING,
+                    description="Suchbegriff für Cape Coral, z. B. 'pool', 'lanai', 'garage', 'thermostat', 'light'.",
+                )
+            },
+            required=["query"],
+        ),
+        behavior=nb,
+    )
+
     return [
         types.Tool(
             function_declarations=[
                 get_home_summary,
                 search_ha_entities,
                 call_ha_service,
+                get_capecoral_summary,
+                search_capecoral_entities,
                 google_drive_list,
                 google_drive_search,
                 google_drive_read,
@@ -227,6 +259,7 @@ class GeminiLiveSession:
         budget_guard: BudgetGuard,
         agy_bridge: AgyBridge,
         ha_fast: FastHomeAssistant,
+        ha_capecoral: CapeCoralReadOnlyHA,
         google_fast: FastGoogleClient,
         send_audio: Callable[[bytes], Awaitable[None]],
         send_json: Callable[[dict], Awaitable[None]],
@@ -235,6 +268,7 @@ class GeminiLiveSession:
         self.budget_guard = budget_guard
         self.agy_bridge = agy_bridge
         self.ha_fast = ha_fast
+        self.ha_capecoral = ha_capecoral
         self.google_fast = google_fast
         self.send_audio = send_audio
         self.send_json = send_json
@@ -665,6 +699,42 @@ class GeminiLiveSession:
             try:
                 res = await self.ha_fast.call_service(dom, srv, eid)
                 return types.FunctionResponse(id=call_id, name=name, scheduling=sched, response=res)
+            except Exception as exc:
+                return types.FunctionResponse(id=call_id, name=name, scheduling=sched, response={"error": str(exc)})
+
+        if name == "get_capecoral_summary":
+            await self.send_json(
+                WorkbenchEvent(kind="tool", title="HA Cape Coral (RO)", detail="Lese Live-Status…").model_dump()
+            )
+            try:
+                summary = await self.ha_capecoral.get_summary()
+                klima_c = summary["haus_klima"]["ist"]["c"]
+                pool_c = summary["pool"]["ist"]["c"]
+                await self.send_json(
+                    WorkbenchEvent(
+                        kind="output",
+                        title="Cape Coral (Read-Only)",
+                        detail=(
+                            f"Wetter: {summary['wetter']} · Haus: {klima_c} °C · "
+                            f"Pool: {pool_c} °C · Tür: {summary['frontdoor_schloss']} · "
+                            f"Lichter an: {summary['lichter_an_anzahl']}"
+                        ),
+                    ).model_dump()
+                )
+                return types.FunctionResponse(id=call_id, name=name, scheduling=sched, response=summary)
+            except Exception as exc:
+                return types.FunctionResponse(id=call_id, name=name, scheduling=sched, response={"error": str(exc)})
+
+        if name == "search_capecoral_entities":
+            q = str(args.get("query", "")).strip()
+            await self.send_json(
+                WorkbenchEvent(kind="tool", title="Cape Coral Suche (RO)", detail=q).model_dump()
+            )
+            try:
+                matches = await self.ha_capecoral.search_entities(q)
+                return types.FunctionResponse(
+                    id=call_id, name=name, scheduling=sched, response={"matches": matches, "read_only": True}
+                )
             except Exception as exc:
                 return types.FunctionResponse(id=call_id, name=name, scheduling=sched, response={"error": str(exc)})
 

@@ -26,7 +26,7 @@ from .budget_guard import BudgetGuard
 from .config import Settings, load_settings, update_env_file
 from .gemini_live import GeminiLiveSession
 from .google_fast import FastGoogleClient
-from .ha_fast import FastHomeAssistant
+from .ha_fast import CapeCoralReadOnlyHA, FastHomeAssistant
 from .protocol import (
     ApprovalRequestEvent,
     ClientControlMessage,
@@ -139,6 +139,7 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
         share_store=share_store,
     )
     ha_fast = FastHomeAssistant()
+    ha_capecoral = CapeCoralReadOnlyHA()
     google_fast = FastGoogleClient()
 
     app = FastAPI(title="J.A.R.V.I.S. Voice Bridge", version=__version__)
@@ -147,6 +148,7 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
     app.state.agy_bridge = agy_bridge
     app.state.share_store = share_store
     app.state.ha_fast = ha_fast
+    app.state.ha_capecoral = ha_capecoral
     app.state.google_fast = google_fast
 
     # Sliding-window brute-force guard for public HTTPS/WSS tunnel exposure
@@ -497,6 +499,7 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
             budget_guard=budget_guard,
             agy_bridge=agy_bridge,
             ha_fast=ha_fast,
+            ha_capecoral=ha_capecoral,
             google_fast=google_fast,
             send_audio=send_audio_safe,
             send_json=send_json_safe,

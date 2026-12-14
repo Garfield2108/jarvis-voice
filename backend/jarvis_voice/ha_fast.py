@@ -196,3 +196,153 @@ class FastHomeAssistant:
             )
             r.raise_for_status()
             return {"ok": True, "domain": dom, "service": srv, "entity_id": entity_id}
+
+
+def _f_to_c(val: Any) -> Optional[float]:
+    try:
+        return round((float(val) - 32.0) * 5.0 / 9.0, 1)
+    except (TypeError, ValueError):
+        return None
+
+
+def _load_capecoral_env(env_path: Path) -> tuple[str, str, Optional[str]]:
+    url = os.environ.get("HA_CAPECORAL_URL", "").strip()
+    token = os.environ.get("HA_CAPECORAL_TOKEN", "").strip()
+    proxy = os.environ.get("HA_CAPECORAL_HTTP_PROXY", "").strip() or None
+    if env_path.is_file():
+        for raw in env_path.read_text(encoding="utf-8").splitlines():
+            line = raw.strip()
+            if not line or line.startswith("#"):
+                continue
+            if line.startswith("export "):
+                line = line[7:].strip()
+            if "=" not in line:
+                continue
+            k, v = line.split("=", 1)
+            k = k.strip()
+            v = v.strip().strip('"').strip("'")
+            if k == "HA_CAPECORAL_URL" and not url:
+                url = v.rstrip("/")
+            elif k == "HA_CAPECORAL_TOKEN" and not token:
+                token = v
+            elif k == "HA_CAPECORAL_HTTP_PROXY" and not proxy and v:
+                proxy = v
+    return url.rstrip("/"), token, proxy
+
+
+class CapeCoralReadOnlyHA:
+    """Strictly READ-ONLY async Home Assistant client for Cape Coral (Florida).
+
+    By design this class exposes ONLY GET queries and zero write/service methods.
+    """
+
+    def __init__(self, env_path: Optional[Path] = None) -> None:
+        self.env_path = env_path or (Path.home() / ".gemini" / "ha_capecoral.env")
+        self.url, self.token, self.http_proxy = _load_capecoral_env(self.env_path)
+
+    @property
+    def is_configured(self) -> bool:
+        return bool(self.url and self.token)
+
+    async def _fetch_states(self) -> list[dict[str, Any]]:
+        if not self.is_configured:
+            raise RuntimeError("Cape Coral HA (ha_capecoral.env) nicht konfiguriert")
+        async with httpx.AsyncClient(proxy=self.http_proxy, timeout=10.0, verify=False) as client:
+            r = await client.get(
+                f"{self.url}/api/states",
+                headers={"Authorization": f"Bearer {self.token}"},
+            )
+            r.raise_for_status()
+            return r.json()
+
+    async def get_summary(self) -> dict[str, Any]:
+        """Return a strictly read-only snapshot of Cape Coral with both °F and °C."""
+        states = await self._fetch_states()
+        by_id = {s["entity_id"]: s for s in states}
+
+        def temp_pair(raw_f: Any) -> dict[str, Any]:
+            c = _f_to_c(raw_f)
+            return {"f": raw_f, "c": c}
+
+        thermo = by_id.get("climate.controlroom_thermostat", {})
+        thermo_a = thermo.get("attributes", {})
+        pool = by_id.get("climate.pool", {})
+        pool_a = pool.get("attributes", {})
+        spa = by_id.get("climate.spa", {})
+        spa_a = spa.get("attributes", {})
+        weather = by_id.get("weather.forecast_home", {})
+        air_temp = by_id.get("sensor.air_temp", {}).get("state")
+        pool_temp = by_id.get("sensor.pool_temp", {}).get("state") or pool_a.get("current_temperature")
+
+        doors: dict[str, str] = {}
+        for s in states:
+            eid = s["entity_id"]
+            if not eid.startswith("binary_sensor."):
+                continue
+            attrs = s.get("attributes", {})
+            if attrs.get("device_class") in ("door", "window", "garage_door", "opening", "moisture"):
+                doors[attrs.get("friendly_name") or eid] = str(s.get("state"))
+
+        lights_on: list[str] = []
+        for s in states:
+            eid = s["entity_id"]
+            if eid.startswith("light.") and s.get("state") == "on":
+                attrs = s.get("attributes", {})
+                if not attrs.get("entity_id"):
+                    lights_on.append(attrs.get("friendly_name") or eid)
+
+        return {
+            "standort": "Cape Coral, Florida (READ-ONLY)",
+            "wetter": weather.get("state", "unbekannt"),
+            "aussentemperatur": temp_pair(air_temp),
+            "haus_klima": {
+                "modus": thermo.get("state", "unbekannt"),
+                "ist": temp_pair(thermo_a.get("current_temperature")),
+                "soll": temp_pair(thermo_a.get("temperature")),
+            },
+            "pool": {
+                "modus": pool.get("state", "unbekannt"),
+                "ist": temp_pair(pool_temp),
+                "soll": temp_pair(pool_a.get("temperature")),
+            },
+            "spa": {
+                "modus": spa.get("state", "unbekannt"),
+                "soll": temp_pair(spa_a.get("temperature")),
+            },
+            "frontdoor_schloss": by_id.get("lock.frontdoor", {}).get("state", "unbekannt"),
+            "tueren_sensoren": doors,
+            "lichter_an_anzahl": len(lights_on),
+            "lichter_an": lights_on[:8],
+            "read_only": True,
+        }
+
+    async def search_entities(self, query: str, limit: int = 12) -> list[dict[str, Any]]:
+        """Read-only entity search on Cape Coral Home Assistant."""
+        states = await self._fetch_states()
+        terms = [t.lower() for t in query.split() if t.strip()]
+        matches: list[dict[str, Any]] = []
+        for s in states:
+            eid = s["entity_id"]
+            attrs = s.get("attributes", {})
+            fname = str(attrs.get("friendly_name") or "")
+            hay = f"{eid} {fname}".lower()
+            if all(t in hay for t in terms):
+                unit = attrs.get("unit_of_measurement", "")
+                entry: dict[str, Any] = {
+                    "entity_id": eid,
+                    "name": fname or eid,
+                    "state": s.get("state"),
+                    "unit": unit,
+                }
+                if unit == "°F":
+                    entry["celsius"] = _f_to_c(s.get("state"))
+                if eid.startswith("climate."):
+                    entry["ist_f"] = attrs.get("current_temperature")
+                    entry["ist_c"] = _f_to_c(attrs.get("current_temperature"))
+                    entry["soll_f"] = attrs.get("temperature")
+                    entry["soll_c"] = _f_to_c(attrs.get("temperature"))
+                matches.append(entry)
+                if len(matches) >= limit:
+                    break
+        return matches
+
