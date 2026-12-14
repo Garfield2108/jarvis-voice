@@ -176,4 +176,25 @@ async def test_fast_ha_blocks_siren_and_unlock(tmp_path: Path) -> None:
     assert res_unlock["ok"] is False and res_unlock["blocked"] is True
 
 
+def test_budget_guard_cumulative_delta_no_double_counting(tmp_path: Path) -> None:
+    from types import SimpleNamespace
+
+    guard = BudgetGuard(tmp_path / "delta.db", monthly_budget_usd=8.50, free_tier_mode=True)
+    m1 = SimpleNamespace(
+        prompt_tokens_details=[SimpleNamespace(modality="AUDIO", token_count=10_000)],
+        response_tokens_details=[SimpleNamespace(modality="AUDIO", token_count=100)],
+    )
+    m2 = SimpleNamespace(
+        prompt_tokens_details=[SimpleNamespace(modality="AUDIO", token_count=10_050)],
+        response_tokens_details=[SimpleNamespace(modality="AUDIO", token_count=100)],
+    )
+    s1, pa, pt = guard.record_gemini_usage_metadata("gemini-4-live", m1, 0, 0)
+    s2, pa, pt = guard.record_gemini_usage_metadata("gemini-4-live", m2, pa, pt)
+    assert pa == 10_050
+    # Total prompt audio billed must be 10_050 (NOT 20_050!)
+    assert s2.prompt_tokens == 10_050
+    assert s2.spent_usd < 0.05
+
+
+
 

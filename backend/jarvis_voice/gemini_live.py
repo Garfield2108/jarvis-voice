@@ -32,12 +32,13 @@ Sprich Andy gelegentlich mit „Andy“ oder „Boss“ an.
 
 WICHTIGE REGELN FÜR SPRACHGESPRÄCHE:
 1. Halte deine gesprochenen Antworten kurz und auf den Punkt (typisch 1–3 Sätze). Lies NIEMALS langen Code, YAML oder lange Tabellen vor – verweise dafür kurz aufs Display.
-2. Für schnelle Fragen zum Zuhause („Wie geht es meinem Zuhause?“, Status, Türen, Lichter, Temperaturen, Serverraum, Wasser, Anwesenheit) nutze IMMER zuerst die blitzschnellen Home-Assistant-Tools (`get_home_summary`, `search_ha_entities`, `call_ha_service`) — die antworten in unter einer Sekunde!
-3. NUR für echtes Bauen, Programmieren, Dateien ändern, Dashboards/Automationen erstellen, Google Kalender/Mails oder tiefe Recherche nutze `ask_jarvis_workbench`!
+2. Für schnelle Fragen zum Zuhause („Wie geht es meinem Zuhause?“, Zimmer-Temperaturen, Türen, Lichter, Serverraum, Wasser, Anwesenheit) nutze IMMER zuerst `get_home_summary` — dort stehen alle echten Raum-Temperaturen (`zimmer_temperaturen_ist_und_soll`) mit `ist_c` (aktuelle Ist-Temperatur!) und `soll_c` (Soll-Wert)! Nenne bei Temperaturfragen IMMER zuerst die Ist-Temperatur (`ist_c`), nicht den Soll-Wert!
+3. Für einzelne andere Sensoren/Geräte nutze `search_ha_entities` und `call_ha_service` (<0,3s).
+4. NUR für echtes Bauen, Programmieren, Dateien ändern, Dashboards/Automationen erstellen, Google Kalender/Mails oder tiefe Recherche nutze `ask_jarvis_workbench`!
    - Sag Andy vorher in einem kurzen Satz Bescheid (z. B. „Ich starte das im Hintergrund auf der Werkbank, Boss – du kannst gerne weiterreden.“).
    - Das Tool läuft asynchron im Hintergrund; du bleibst währenddessen voll ansprechbar!
-4. Wenn eine Aktion riskant ist (Neustart Home Assistant/Server, Löschen von Dateien/Automationen, Alarmsirene, Haustür aufschließen, Tailscale), nutze `ask_jarvis_workbench` mit `requires_approval=true`.
-5. Wenn Andy nach seinem Budget oder Verbrauch fragt, nutze `get_budget_status`.
+5. Wenn eine Aktion riskant ist (Neustart Home Assistant/Server, Löschen von Dateien/Automationen, Alarmsirene, Haustür aufschließen, Tailscale), nutze `ask_jarvis_workbench` mit `requires_approval=true`.
+6. Wenn Andy nach seinem Budget oder Verbrauch fragt, nutze `get_budget_status` und weise darauf hin, ob er im kostenlosen Free Tier (0 € echt) ist.
 """.strip()
 
 
@@ -172,6 +173,8 @@ class GeminiLiveSession:
         self._send_lock = asyncio.Lock()
         self._last_activity = time.monotonic()
         self._last_state: str = ""
+        self._sess_prev_prompt_audio: int = 0
+        self._sess_prev_prompt_text: int = 0
         self.active_model: str = ""
 
     @property
@@ -259,6 +262,9 @@ class GeminiLiveSession:
             tools=_build_live_tools(),
             input_audio_transcription=types.AudioTranscriptionConfig(),
             output_audio_transcription=types.AudioTranscriptionConfig(),
+            context_window_compression=types.ContextWindowCompressionConfig(
+                sliding_window=types.SlidingWindow()
+            ),
         )
 
     async def _run_loop(self) -> None:
@@ -290,6 +296,8 @@ class GeminiLiveSession:
                 config = self._build_config()
                 async with client.aio.live.connect(model=model_id, config=config) as session:
                     self.active_model = model_id
+                    self._sess_prev_prompt_audio = 0
+                    self._sess_prev_prompt_text = 0
                     self.budget_guard.record_session_start(model_id)
                     await self.send_json(self.budget_guard.snapshot().model_dump())
                     await self.send_json(
@@ -404,14 +412,21 @@ class GeminiLiveSession:
 
                 self._last_activity = time.monotonic()
 
-                # 1. Usage metadata accounting + hard cap check
+                # 1. Usage metadata accounting (delta-only within session!) + hard cap check
                 usage = getattr(response, "usage_metadata", None)
                 if usage is not None:
-                    snap: BudgetSnapshot = self.budget_guard.record_gemini_usage_metadata(
-                        model_id, usage
+                    (
+                        snap,
+                        self._sess_prev_prompt_audio,
+                        self._sess_prev_prompt_text,
+                    ) = self.budget_guard.record_gemini_usage_metadata(
+                        model_id,
+                        usage,
+                        self._sess_prev_prompt_audio,
+                        self._sess_prev_prompt_text,
                     )
                     await self.send_json(snap.model_dump())
-                    if snap.capped:
+                    if snap.capped and not snap.free_tier_mode:
                         logger.warning("Hard monthly budget cap reached ($%.2f)", snap.limit_usd)
                         await self.send_json(
                             StatusEvent(

@@ -103,20 +103,21 @@ class FastHomeAssistant:
                 if not attrs.get("entity_id"):
                     lights_on.append(attrs.get("friendly_name") or eid)
 
-        temps: dict[str, str] = {}
+        room_temps: dict[str, dict[str, Any]] = {}
         for s in states:
             eid = s["entity_id"]
-            if not eid.startswith("sensor."):
+            if not eid.startswith("climate.sensor_"):
                 continue
             attrs = s.get("attributes", {})
-            if attrs.get("device_class") == "temperature":
-                st = s.get("state")
-                if st not in ("unknown", "unavailable", None):
-                    name = attrs.get("friendly_name") or eid
-                    if any(k in name.lower() for k in ("wohnzimmer", "büro", "buro", "außen", "aussen", "server", "schlaf", "keller")):
-                        temps[name] = f"{st} {attrs.get('unit_of_measurement', '°C')}".strip()
-                        if len(temps) >= 6:
-                            break
+            room = (attrs.get("friendly_name") or eid).replace("Sensor ", "").strip()
+            cur = attrs.get("current_temperature")
+            tgt = attrs.get("temperature")
+            room_temps[room] = {
+                "ist_c": cur,
+                "soll_c": tgt,
+            }
+
+        outside_temp = val("sensor.controlroom_hermetschwil_staffeln_hochsttemperatur_heute")
 
         return {
             "abwesenheitsmodus": val("input_boolean.abwesenheitsmodus"),
@@ -130,7 +131,8 @@ class FastHomeAssistant:
             "local_lvm_auslastung": val("sensor.sys_controlroom_5_storage_local_lvm_auslastung"),
             "batterie_schwach_anzahl": val("sensor.batterie_schwach"),
             "wasserverbrauch_heute": val("sensor.watermeter_wasserverbrauch_tag"),
-            "temperaturen": temps,
+            "zimmer_temperaturen_ist_und_soll": room_temps,
+            "aussen_hoechsttemperatur_heute": outside_temp,
         }
 
     async def search_entities(self, query: str, limit: int = 12) -> list[dict[str, Any]]:
@@ -140,18 +142,21 @@ class FastHomeAssistant:
         matches: list[dict[str, Any]] = []
         for s in states:
             eid = s["entity_id"]
-            fname = str(s.get("attributes", {}).get("friendly_name") or "")
+            attrs = s.get("attributes", {})
+            fname = str(attrs.get("friendly_name") or "")
             hay = f"{eid} {fname}".lower()
             if all(t in hay for t in terms):
-                unit = s.get("attributes", {}).get("unit_of_measurement", "")
-                matches.append(
-                    {
-                        "entity_id": eid,
-                        "name": fname or eid,
-                        "state": s.get("state"),
-                        "unit": unit,
-                    }
-                )
+                unit = attrs.get("unit_of_measurement", "")
+                entry: dict[str, Any] = {
+                    "entity_id": eid,
+                    "name": fname or eid,
+                    "state": s.get("state"),
+                    "unit": unit,
+                }
+                if eid.startswith("climate."):
+                    entry["ist_temperatur_c"] = attrs.get("current_temperature")
+                    entry["soll_temperatur_c"] = attrs.get("temperature")
+                matches.append(entry)
                 if len(matches) >= limit:
                     break
         return matches

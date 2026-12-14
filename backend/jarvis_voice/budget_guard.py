@@ -141,10 +141,21 @@ class BudgetGuard:
             conn.commit()
         return self.snapshot(month)
 
-    def record_gemini_usage_metadata(self, model: str, usage_metadata: object) -> BudgetSnapshot:
-        """Extract modality-specific or conservative fallback token counts from Gemini SDK usage_metadata."""
-        prompt_audio = 0
-        prompt_text = 0
+    def record_gemini_usage_metadata(
+        self,
+        model: str,
+        usage_metadata: object,
+        session_prev_prompt_audio: int = 0,
+        session_prev_prompt_text: int = 0,
+    ) -> tuple[BudgetSnapshot, int, int]:
+        """Extract delta token counts from Gemini Live cumulative usage_metadata.
+
+        Gemini Live emits usage_metadata repeatedly within one session with cumulative
+        prompt token counts. We only bill the positive delta since the last update
+        in the same session to avoid massive over-counting.
+        """
+        cum_prompt_audio = 0
+        cum_prompt_text = 0
         resp_audio = 0
         resp_text = 0
 
@@ -153,9 +164,9 @@ class BudgetGuard:
             modality = str(getattr(item, "modality", "")).upper()
             count = int(getattr(item, "token_count", 0) or 0)
             if "AUDIO" in modality:
-                prompt_audio += count
+                cum_prompt_audio += count
             else:
-                prompt_text += count
+                cum_prompt_text += count
 
         resp_details = getattr(usage_metadata, "response_tokens_details", None) or []
         for item in resp_details:
@@ -166,9 +177,8 @@ class BudgetGuard:
             else:
                 resp_text += count
 
-        # Conservative fallback if granular modality details weren't populated
-        if prompt_audio == 0 and prompt_text == 0:
-            prompt_audio = int(getattr(usage_metadata, "prompt_token_count", 0) or 0)
+        if cum_prompt_audio == 0 and cum_prompt_text == 0:
+            cum_prompt_audio = int(getattr(usage_metadata, "prompt_token_count", 0) or 0)
         if resp_audio == 0 and resp_text == 0:
             resp_audio = int(
                 getattr(usage_metadata, "response_token_count", 0)
@@ -176,13 +186,23 @@ class BudgetGuard:
                 or 0
             )
 
-        return self.record_usage(
+        delta_prompt_audio = max(0, cum_prompt_audio - session_prev_prompt_audio)
+        delta_prompt_text = max(0, cum_prompt_text - session_prev_prompt_text)
+
+        new_prev_audio = max(session_prev_prompt_audio, cum_prompt_audio)
+        new_prev_text = max(session_prev_prompt_text, cum_prompt_text)
+
+        if delta_prompt_audio == 0 and delta_prompt_text == 0 and resp_audio == 0 and resp_text == 0:
+            return self.snapshot(), new_prev_audio, new_prev_text
+
+        snap = self.record_usage(
             model=model,
-            prompt_audio_tokens=prompt_audio,
-            prompt_text_tokens=prompt_text,
+            prompt_audio_tokens=delta_prompt_audio,
+            prompt_text_tokens=delta_prompt_text,
             response_audio_tokens=resp_audio,
             response_text_tokens=resp_text,
         )
+        return snap, new_prev_audio, new_prev_text
 
     def snapshot(self, month: Optional[str] = None) -> BudgetSnapshot:
         month_key = month or current_month_key()

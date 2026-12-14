@@ -185,9 +185,13 @@ function connect() {
     }
     const msg = JSON.parse(ev.data);
     if (msg.type === 'budget_update') {
-      const modeTag = msg.free_tier_mode ? 'Free' : 'Paid';
-      budgetPill.textContent = `${modeTag} | $${msg.spent_usd.toFixed(2)} / $${msg.limit_usd.toFixed(2)} (${msg.pct}%)`;
-      budgetPill.className = 'budget-pill' + (msg.capped ? ' capped' : msg.warn ? ' warn' : '');
+      if (msg.free_tier_mode) {
+        budgetPill.textContent = `FREE (0€) · ~$${msg.spent_usd.toFixed(2)} Ref.`;
+        budgetPill.className = 'budget-pill';
+      } else {
+        budgetPill.textContent = `Paid | $${msg.spent_usd.toFixed(2)} / $${msg.limit_usd.toFixed(2)} (${msg.pct}%)`;
+        budgetPill.className = 'budget-pill' + (msg.capped ? ' capped' : msg.warn ? ' warn' : '');
+      }
     } else if (msg.type === 'status') {
       orb.textContent = msg.state.toUpperCase();
       orb.className = 'orb ' + msg.state;
