@@ -20,6 +20,7 @@ from .agy_bridge import AgyBridge
 from .budget_guard import BudgetGuard
 from .config import Settings, load_settings, update_env_file
 from .gemini_live import GeminiLiveSession
+from .ha_fast import FastHomeAssistant
 from .protocol import (
     ApprovalRequestEvent,
     ClientControlMessage,
@@ -73,11 +74,13 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
         data_dir=cfg.data_dir,
         timeout_sec=cfg.agy_timeout_sec,
     )
+    ha_fast = FastHomeAssistant()
 
     app = FastAPI(title="J.A.R.V.I.S. Voice Bridge", version=__version__)
     app.state.settings = cfg
     app.state.budget_guard = budget_guard
     app.state.agy_bridge = agy_bridge
+    app.state.ha_fast = ha_fast
 
     # Sliding-window brute-force guard for public HTTPS/WSS tunnel exposure
     auth_failures: dict[str, deque[float]] = defaultdict(deque)
@@ -246,12 +249,22 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
         if auth_header.lower().startswith("bearer "):
             supplied = auth_header[7:].strip()
 
+        await ws.accept()
+        if not supplied:
+            # Allow Web HUD to send {"type":"auth","token":"..."} as first frame so token stays out of access logs
+            try:
+                first_raw = await asyncio.wait_for(ws.receive_text(), timeout=5.0)
+                first_msg = json.loads(first_raw)
+                if first_msg.get("type") == "auth":
+                    supplied = str(first_msg.get("token") or "")
+            except Exception:
+                pass
+
         if not _token_matches(cfg.bridge_token, supplied):
             _record_auth_failure(ip)
             await ws.close(code=4401, reason="Unauthorized")
             return
 
-        await ws.accept()
         logger.info("HUD/Android client connected")
 
         async def send_json_safe(payload: dict) -> None:
@@ -270,6 +283,7 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
             settings=cfg,
             budget_guard=budget_guard,
             agy_bridge=agy_bridge,
+            ha_fast=ha_fast,
             send_audio=send_audio_safe,
             send_json=send_json_safe,
         )

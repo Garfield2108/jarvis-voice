@@ -33,7 +33,7 @@ class Settings(BaseSettings):
 
     live_model: str = Field(default="gemini-4-live", alias="JARVIS_LIVE_MODEL")
     live_fallback_model: str = Field(
-        default="gemini-2.5-flash-native-audio",
+        default="gemini-3.8-live",
         alias="JARVIS_LIVE_FALLBACK_MODEL",
     )
     voice_name: str = Field(default="Charon", alias="JARVIS_VOICE_NAME")

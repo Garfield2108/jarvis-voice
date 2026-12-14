@@ -163,3 +163,17 @@ def test_auth_rate_limiter_blocks_after_10_failures(tmp_path: Path) -> None:
     assert client.get("/api/budget", headers=ok_hdrs).status_code == 200
 
 
+@pytest.mark.asyncio
+async def test_fast_ha_blocks_siren_and_unlock(tmp_path: Path) -> None:
+    from jarvis_voice.ha_fast import FastHomeAssistant
+
+    env = tmp_path / "ha.env"
+    env.write_text('export HA_URL="http://127.0.0.1:9999"\nexport HA_TOKEN="dummy"\n', encoding="utf-8")
+    ha = FastHomeAssistant(ha_env_path=env)
+    res_siren = await ha.call_service("siren", "turn_on", "siren.alarmsirene_wohbzimmer")
+    assert res_siren["ok"] is False and res_siren["blocked"] is True
+    res_unlock = await ha.call_service("lock", "unlock", "lock.haustur_1")
+    assert res_unlock["ok"] is False and res_unlock["blocked"] is True
+
+
+

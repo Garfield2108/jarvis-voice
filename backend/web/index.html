@@ -120,6 +120,7 @@ let audioCtx = null;
 let micStream = null;
 let processor = null;
 let nextPlayTime = 0;
+let activeSources = [];
 
 const tokenInput = document.getElementById('tokenInput');
 tokenInput.value = localStorage.getItem('jarvis_token') || '';
@@ -143,9 +144,12 @@ function connect() {
   if (!token) return alert('Bitte Bridge Token eingeben');
   localStorage.setItem('jarvis_token', token);
   const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
-  ws = new WebSocket(`${proto}//${location.host}/ws?token=${encodeURIComponent(token)}`);
+  ws = new WebSocket(`${proto}//${location.host}/ws`);
   ws.binaryType = 'arraybuffer';
-  ws.onopen = () => addLog('tool', 'SYSTEM', 'Mit J.A.R.V.I.S. Voice-Bridge verbunden');
+  ws.onopen = () => {
+    ws.send(JSON.stringify({ type: 'auth', token }));
+    addLog('tool', 'SYSTEM', 'Mit J.A.R.V.I.S. Voice-Bridge verbunden');
+  };
   ws.onclose = () => { stopAudio(); orb.textContent = 'OFFLINE'; orb.className = 'orb'; };
   ws.onmessage = (ev) => {
     if (ev.data instanceof ArrayBuffer) {
@@ -166,7 +170,7 @@ function connect() {
     } else if (msg.type === 'workbench_event') {
       addLog(msg.kind === 'error' ? 'error' : 'tool', `WERKBANK · ${msg.title}`, msg.detail);
     } else if (msg.type === 'audio_interrupt') {
-      nextPlayTime = 0;
+      stopPlayback();
     } else if (msg.type === 'fallback_speech') {
       if ('speechSynthesis' in window) {
         const u = new SpeechSynthesisUtterance(msg.text);
@@ -188,8 +192,17 @@ function connect() {
   };
 }
 
+function stopPlayback() {
+  for (const s of activeSources) {
+    try { s.stop(); } catch (_) {}
+  }
+  activeSources = [];
+  nextPlayTime = 0;
+}
+
 function playPcm24k(arrayBuffer) {
   if (!audioCtx) audioCtx = new AudioContext({ sampleRate: 24000 });
+  if (audioCtx.state === 'suspended') audioCtx.resume();
   const int16 = new Int16Array(arrayBuffer);
   const float32 = new Float32Array(int16.length);
   for (let i = 0; i < int16.length; i++) float32[i] = int16[i] / 32768;
@@ -202,6 +215,10 @@ function playPcm24k(arrayBuffer) {
   if (nextPlayTime < now) nextPlayTime = now;
   src.start(nextPlayTime);
   nextPlayTime += buf.duration;
+  activeSources.push(src);
+  src.onended = () => {
+    activeSources = activeSources.filter(x => x !== src);
+  };
 }
 
 async function startLive() {

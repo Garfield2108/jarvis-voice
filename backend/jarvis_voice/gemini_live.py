@@ -1,4 +1,4 @@
-"""Gemini Live API real-time audio session with tool delegation to J.A.R.V.I.S. (agy)."""
+"""Gemini Live API real-time audio session with NON_BLOCKING fast HA & agy workbench tools."""
 
 from __future__ import annotations
 
@@ -13,6 +13,7 @@ from google.genai import types
 from .agy_bridge import AgyBridge
 from .budget_guard import BudgetGuard
 from .config import Settings
+from .ha_fast import FastHomeAssistant
 from .protocol import (
     ApprovalRequestEvent,
     AudioInterruptEvent,
@@ -31,22 +32,69 @@ Sprich Andy gelegentlich mit „Andy“ oder „Boss“ an.
 
 WICHTIGE REGELN FÜR SPRACHGESPRÄCHE:
 1. Halte deine gesprochenen Antworten kurz und auf den Punkt (typisch 1–3 Sätze). Lies NIEMALS langen Code, YAML oder lange Tabellen vor – verweise dafür kurz aufs Display.
-2. Für lockeres Brainstorming, kurze Rückfragen und Planung antwortest du direkt in Echtzeit.
-3. Sobald Andy etwas ECHTES prüfen, schalten, auslesen, recherchieren oder bauen will (Home Assistant, Sensoren, Automationen, Dashboards, NextFloor, Proxmox, Kalender/Mails, Dateien, Code, GitHub), rufe IMMER das Tool `ask_jarvis_workbench` auf!
-   - Sag Andy vorher in einem kurzen Satz Bescheid (z. B. „Bin dran, Boss, ich prüfe das kurz auf der Werkbank.“), damit keine unangenehme Stille entsteht.
-   - Gib anschließend die Essenz des Tool-Ergebnisses ruhig und knapp wieder.
-4. Wenn eine Aktion riskant ist (Neustart Home Assistant/Server, Löschen von Dateien/Automationen, Alarmsirene, Tailscale-Netzwerk), setze `requires_approval=true` und nenne den Grund.
+2. Für schnelle Fragen zum Zuhause („Wie geht es meinem Zuhause?“, Status, Türen, Lichter, Temperaturen, Serverraum, Wasser, Anwesenheit) nutze IMMER zuerst die blitzschnellen Home-Assistant-Tools (`get_home_summary`, `search_ha_entities`, `call_ha_service`) — die antworten in unter einer Sekunde!
+3. NUR für echtes Bauen, Programmieren, Dateien ändern, Dashboards/Automationen erstellen, Google Kalender/Mails oder tiefe Recherche nutze `ask_jarvis_workbench`!
+   - Sag Andy vorher in einem kurzen Satz Bescheid (z. B. „Ich starte das im Hintergrund auf der Werkbank, Boss – du kannst gerne weiterreden.“).
+   - Das Tool läuft asynchron im Hintergrund; du bleibst währenddessen voll ansprechbar!
+4. Wenn eine Aktion riskant ist (Neustart Home Assistant/Server, Löschen von Dateien/Automationen, Alarmsirene, Haustür aufschließen, Tailscale), nutze `ask_jarvis_workbench` mit `requires_approval=true`.
 5. Wenn Andy nach seinem Budget oder Verbrauch fragt, nutze `get_budget_status`.
 """.strip()
 
 
 def _build_live_tools() -> list[types.Tool]:
+    nb = types.Behavior.NON_BLOCKING
+
+    get_home_summary = types.FunctionDeclaration(
+        name="get_home_summary",
+        description=(
+            "Blitzschneller (<0,3s) Live-Überblick über Andys Zuhause: Anwesenheit, "
+            "Abwesenheitsmodus, Haustürschloss, offene Türen/Fenster, eingeschaltete Lichter, "
+            "Homeserver-Warnung, EDV-Rack-Leistung, Batteriewarnungen, Wasserverbrauch & Temperaturen."
+        ),
+        parameters=types.Schema(type=types.Type.OBJECT, properties={}),
+        behavior=nb,
+    )
+
+    search_ha_entities = types.FunctionDeclaration(
+        name="search_ha_entities",
+        description="Sucht blitzschnell (<0,3s) beliebige Home-Assistant-Sensoren, Schalter oder Lichter nach Name oder Raum.",
+        parameters=types.Schema(
+            type=types.Type.OBJECT,
+            properties={
+                "query": types.Schema(
+                    type=types.Type.STRING,
+                    description="Suchbegriff, z. B. 'wohnzimmer licht', 'keller temperatur', 'proxmox', 'garage'.",
+                )
+            },
+            required=["query"],
+        ),
+        behavior=nb,
+    )
+
+    call_ha_service = types.FunctionDeclaration(
+        name="call_ha_service",
+        description=(
+            "Schaltet blitzschnell (<0,3s) ein sicheres Home-Assistant-Gerät (z. B. light.turn_on, "
+            "light.turn_off, switch.turn_on, switch.turn_off, scene.turn_on, climate.set_temperature)."
+        ),
+        parameters=types.Schema(
+            type=types.Type.OBJECT,
+            properties={
+                "domain": types.Schema(type=types.Type.STRING, description="z. B. light, switch, scene, cover"),
+                "service": types.Schema(type=types.Type.STRING, description="z. B. turn_on, turn_off, toggle"),
+                "entity_id": types.Schema(type=types.Type.STRING, description="Exakte Home Assistant entity_id"),
+            },
+            required=["domain", "service", "entity_id"],
+        ),
+        behavior=nb,
+    )
+
     ask_workbench = types.FunctionDeclaration(
         name="ask_jarvis_workbench",
         description=(
-            "Delegiert eine echte Aufgabe an J.A.R.V.I.S.' Werkbank (Antigravity / agy) "
-            "mit Vollzugriff auf Home Assistant, Proxmox, Google Kalender/Gmail, Dateien, "
-            "Code, Dashboards und Shell-Werkzeuge."
+            "Startet eine größere Aufgabe asynchron im Hintergrund auf J.A.R.V.I.S.' Werkbank "
+            "(Antigravity / agy) für Code, Dateien, Home-Assistant-Automationen/Dashboards bauen, "
+            "Google Kalender/Gmail, GitHub oder tiefgehende Server-Diagnose."
         ),
         parameters=types.Schema(
             type=types.Type.OBJECT,
@@ -66,21 +114,35 @@ def _build_live_tools() -> list[types.Tool]:
             },
             required=["task"],
         ),
+        behavior=nb,
     )
 
     get_budget = types.FunctionDeclaration(
         name="get_budget_status",
         description="Gibt den aktuellen monatlichen Token- und Budgetverbrauch der Voice-Bridge zurück.",
         parameters=types.Schema(type=types.Type.OBJECT, properties={}),
+        behavior=nb,
     )
 
     reset_session = types.FunctionDeclaration(
         name="reset_workbench_session",
         description="Startet eine frische Werkbank-Konversation für ein komplett neues Thema.",
         parameters=types.Schema(type=types.Type.OBJECT, properties={}),
+        behavior=nb,
     )
 
-    return [types.Tool(function_declarations=[ask_workbench, get_budget, reset_session])]
+    return [
+        types.Tool(
+            function_declarations=[
+                get_home_summary,
+                search_ha_entities,
+                call_ha_service,
+                ask_workbench,
+                get_budget,
+                reset_session,
+            ]
+        )
+    ]
 
 
 class GeminiLiveSession:
@@ -91,12 +153,14 @@ class GeminiLiveSession:
         settings: Settings,
         budget_guard: BudgetGuard,
         agy_bridge: AgyBridge,
+        ha_fast: FastHomeAssistant,
         send_audio: Callable[[bytes], Awaitable[None]],
         send_json: Callable[[dict], Awaitable[None]],
     ) -> None:
         self.settings = settings
         self.budget_guard = budget_guard
         self.agy_bridge = agy_bridge
+        self.ha_fast = ha_fast
         self.send_audio = send_audio
         self.send_json = send_json
 
@@ -104,6 +168,8 @@ class GeminiLiveSession:
         self._audio_end_event = asyncio.Event()
         self._stop_event = asyncio.Event()
         self._runner_task: Optional[asyncio.Task[None]] = None
+        self._tool_tasks: set[asyncio.Task[None]] = set()
+        self._send_lock = asyncio.Lock()
         self._last_activity = time.monotonic()
         self.active_model: str = ""
 
@@ -148,6 +214,11 @@ class GeminiLiveSession:
             self._audio_queue.put_nowait(None)
         except asyncio.QueueFull:
             pass
+        for t in list(self._tool_tasks):
+            t.cancel()
+        if self._tool_tasks:
+            await asyncio.gather(*self._tool_tasks, return_exceptions=True)
+            self._tool_tasks.clear()
         if self._runner_task and not self._runner_task.done():
             self._runner_task.cancel()
             try:
@@ -161,7 +232,6 @@ class GeminiLiveSession:
             return
         self._last_activity = time.monotonic()
         if self._audio_queue.full():
-            # Drop oldest frame to keep latency low
             try:
                 self._audio_queue.get_nowait()
             except asyncio.QueueEmpty:
@@ -261,7 +331,13 @@ class GeminiLiveSession:
             task.cancel()
         await asyncio.gather(*pending, return_exceptions=True)
 
-        # Re-raise unexpected errors from receiver/sender
+        # Cancel any background tool tasks belonging to this closed session
+        for t in list(self._tool_tasks):
+            t.cancel()
+        if self._tool_tasks:
+            await asyncio.gather(*self._tool_tasks, return_exceptions=True)
+            self._tool_tasks.clear()
+
         for task in done:
             exc = task.exception()
             if exc and not isinstance(exc, asyncio.CancelledError):
@@ -281,6 +357,10 @@ class GeminiLiveSession:
         timeout = max(30, self.settings.live_idle_timeout_sec)
         while not self._stop_event.is_set():
             await asyncio.sleep(5)
+            # Don't idle-timeout while a background workbench task is actively running
+            if self._tool_tasks:
+                self._last_activity = time.monotonic()
+                continue
             if time.monotonic() - self._last_activity >= timeout:
                 logger.info("Closing idle Gemini Live session after %ds", timeout)
                 self._stop_event.set()
@@ -298,16 +378,18 @@ class GeminiLiveSession:
         while not self._stop_event.is_set():
             if self._audio_end_event.is_set():
                 self._audio_end_event.clear()
-                await session.send_realtime_input(audio_stream_end=True)  # type: ignore[attr-defined]
+                async with self._send_lock:
+                    await session.send_realtime_input(audio_stream_end=True)  # type: ignore[attr-defined]
             try:
                 chunk = await asyncio.wait_for(self._audio_queue.get(), timeout=0.25)
             except asyncio.TimeoutError:
                 continue
             if chunk is None:
                 return
-            await session.send_realtime_input(  # type: ignore[attr-defined]
-                audio=types.Blob(data=chunk, mime_type="audio/pcm;rate=16000")
-            )
+            async with self._send_lock:
+                await session.send_realtime_input(  # type: ignore[attr-defined]
+                    audio=types.Blob(data=chunk, mime_type="audio/pcm;rate=16000")
+                )
 
     async def _response_receiver(self, session: object, model_id: str) -> None:
         async for response in session.receive():  # type: ignore[attr-defined]
@@ -398,27 +480,85 @@ class GeminiLiveSession:
                 if getattr(sc, "turn_complete", False):
                     await self.send_json(
                         StatusEvent(
-                            state="listening",
+                            state="building" if self._tool_tasks else "listening",
                             mode="live",
                             model=model_id,
                             conversation_id=self.agy_bridge.conversation_id,
                         ).model_dump()
                     )
 
-            # 3. Tool calls -> delegate to real J.A.R.V.I.S. (agy) workbench!
+            # 3. Tool calls -> ALWAYS run asynchronously so live audio & barge-in NEVER block!
             tool_call = getattr(response, "tool_call", None)
             if tool_call and getattr(tool_call, "function_calls", None):
-                responses: list[types.FunctionResponse] = []
                 for call in tool_call.function_calls:
-                    fn_resp = await self._execute_tool_call(call, model_id)
-                    responses.append(fn_resp)
-                if responses:
-                    await session.send_tool_response(function_responses=responses)  # type: ignore[attr-defined]
+                    task = asyncio.create_task(
+                        self._run_tool_nonblocking(session, call, model_id),
+                        name=f"live-tool-{getattr(call, 'name', 'unknown')}",
+                    )
+                    self._tool_tasks.add(task)
+                    task.add_done_callback(self._tool_tasks.discard)
+
+    async def _run_tool_nonblocking(self, session: object, call: object, model_id: str) -> None:
+        """Execute a tool in the background and push its FunctionResponse when done."""
+        try:
+            fn_resp = await self._execute_tool_call(call, model_id)
+            if self._stop_event.is_set():
+                return
+            async with self._send_lock:
+                await session.send_tool_response(function_responses=[fn_resp])  # type: ignore[attr-defined]
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logger.warning("Non-blocking tool task failed cleanly: %s", exc)
 
     async def _execute_tool_call(self, call: object, model_id: str) -> types.FunctionResponse:
         name = str(getattr(call, "name", ""))
         call_id = str(getattr(call, "id", ""))
         args = getattr(call, "args", None) or {}
+        sched = types.FunctionResponseScheduling.WHEN_IDLE
+
+        if name == "get_home_summary":
+            await self.send_json(
+                WorkbenchEvent(kind="tool", title="Home Assistant", detail="Lese Live-Status…").model_dump()
+            )
+            try:
+                summary = await self.ha_fast.get_home_summary()
+                await self.send_json(
+                    WorkbenchEvent(
+                        kind="output",
+                        title="Zuhause-Status",
+                        detail=f"Abwesenheit: {summary['abwesenheitsmodus']} · Haustür: {summary['haustuer_schloss']} · Lichter an: {summary['lichter_an_anzahl']} · Server-Warnung: {summary['homeserver_warnung']} · Rack: {summary['edv_rack_leistung']}",
+                    ).model_dump()
+                )
+                return types.FunctionResponse(id=call_id, name=name, scheduling=sched, response=summary)
+            except Exception as exc:
+                return types.FunctionResponse(id=call_id, name=name, scheduling=sched, response={"error": str(exc)})
+
+        if name == "search_ha_entities":
+            q = str(args.get("query", "")).strip()
+            await self.send_json(
+                WorkbenchEvent(kind="tool", title="HA-Suche", detail=q).model_dump()
+            )
+            try:
+                matches = await self.ha_fast.search_entities(q)
+                return types.FunctionResponse(
+                    id=call_id, name=name, scheduling=sched, response={"matches": matches}
+                )
+            except Exception as exc:
+                return types.FunctionResponse(id=call_id, name=name, scheduling=sched, response={"error": str(exc)})
+
+        if name == "call_ha_service":
+            dom = str(args.get("domain", "")).strip()
+            srv = str(args.get("service", "")).strip()
+            eid = str(args.get("entity_id", "")).strip()
+            await self.send_json(
+                WorkbenchEvent(kind="tool", title=f"HA {dom}.{srv}", detail=eid).model_dump()
+            )
+            try:
+                res = await self.ha_fast.call_service(dom, srv, eid)
+                return types.FunctionResponse(id=call_id, name=name, scheduling=sched, response=res)
+            except Exception as exc:
+                return types.FunctionResponse(id=call_id, name=name, scheduling=sched, response={"error": str(exc)})
 
         if name == "get_budget_status":
             snap = self.budget_guard.snapshot()
@@ -426,6 +566,7 @@ class GeminiLiveSession:
             return types.FunctionResponse(
                 id=call_id,
                 name=name,
+                scheduling=sched,
                 response={
                     "month": snap.month,
                     "free_tier_mode": snap.free_tier_mode,
@@ -449,6 +590,7 @@ class GeminiLiveSession:
             return types.FunctionResponse(
                 id=call_id,
                 name=name,
+                scheduling=sched,
                 response={"status": "reset_ok"},
             )
 
@@ -484,6 +626,7 @@ class GeminiLiveSession:
             return types.FunctionResponse(
                 id=call_id,
                 name=name,
+                scheduling=sched,
                 response={
                     "ok": result.ok,
                     "spoken_summary": result.spoken_summary,
@@ -495,5 +638,6 @@ class GeminiLiveSession:
         return types.FunctionResponse(
             id=call_id,
             name=name,
+            scheduling=sched,
             response={"error": f"Unbekanntes Tool: {name}"},
         )
