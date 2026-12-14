@@ -94,6 +94,9 @@
       </div>
       <div class="orb-wrap">
         <div id="orb" class="orb">STANDBY</div>
+        <div style="width:180px;height:6px;background:#071021;border-radius:99px;overflow:hidden;border:1px solid var(--border);">
+          <div id="micBar" style="height:100%;width:0%;background:var(--green);transition:width 60ms linear;"></div>
+        </div>
         <div id="statusDetail" style="color:var(--muted);font-size:0.86rem;text-align:center;">
           Tippe auf den Arc-Reactor für Gemini Live
         </div>
@@ -117,6 +120,7 @@
 let ws = null;
 let liveActive = false;
 let audioCtx = null;
+let micCtx = null;
 let micStream = null;
 let processor = null;
 let nextPlayTime = 0;
@@ -125,18 +129,41 @@ let activeSources = [];
 const tokenInput = document.getElementById('tokenInput');
 tokenInput.value = localStorage.getItem('jarvis_token') || '';
 const orb = document.getElementById('orb');
+const micBar = document.getElementById('micBar');
 const statusDetail = document.getElementById('statusDetail');
 const logEl = document.getElementById('log');
 const budgetPill = document.getElementById('budgetPill');
 const approvalSlot = document.getElementById('approvalSlot');
 
+let lastTranscriptEl = null;
+let lastTranscriptRole = null;
+
 function addLog(kind, title, text) {
+  lastTranscriptEl = null;
+  lastTranscriptRole = null;
   const div = document.createElement('div');
   div.className = 'entry ' + kind;
   div.innerHTML = `<div class="meta">${title}</div><div></div>`;
   div.lastChild.textContent = text;
   logEl.appendChild(div);
   logEl.scrollTop = logEl.scrollHeight;
+}
+
+function appendTranscript(role, text, isFinal) {
+  if (lastTranscriptEl && lastTranscriptRole === role) {
+    lastTranscriptEl.lastChild.textContent += text;
+    logEl.scrollTop = logEl.scrollHeight;
+    if (isFinal) { lastTranscriptEl = null; lastTranscriptRole = null; }
+    return;
+  }
+  const div = document.createElement('div');
+  div.className = 'entry ' + (role === 'user' ? 'user' : 'assistant');
+  div.innerHTML = `<div class="meta">${role === 'user' ? 'ANDY' : 'J.A.R.V.I.S.'}</div><div></div>`;
+  div.lastChild.textContent = text;
+  logEl.appendChild(div);
+  logEl.scrollTop = logEl.scrollHeight;
+  lastTranscriptEl = isFinal ? null : div;
+  lastTranscriptRole = isFinal ? null : role;
 }
 
 function connect() {
@@ -166,7 +193,7 @@ function connect() {
       orb.className = 'orb ' + msg.state;
       statusDetail.textContent = msg.detail || msg.model || msg.state;
     } else if (msg.type === 'transcript') {
-      addLog(msg.role === 'user' ? 'user' : 'assistant', msg.role.toUpperCase(), msg.text);
+      appendTranscript(msg.role, msg.text, !!msg.final);
     } else if (msg.type === 'workbench_event') {
       addLog(msg.kind === 'error' ? 'error' : 'tool', `WERKBANK · ${msg.title}`, msg.detail);
     } else if (msg.type === 'audio_interrupt') {
@@ -221,28 +248,79 @@ function playPcm24k(arrayBuffer) {
   };
 }
 
+function downsampleTo16k(float32Buffer, inputSampleRate) {
+  if (inputSampleRate === 16000) {
+    const out = new Int16Array(float32Buffer.length);
+    for (let i = 0; i < float32Buffer.length; i++) {
+      const s = Math.max(-1, Math.min(1, float32Buffer[i]));
+      out[i] = s < 0 ? s * 32768 : s * 32767;
+    }
+    return out;
+  }
+  const ratio = inputSampleRate / 16000;
+  const newLen = Math.round(float32Buffer.length / ratio);
+  const out = new Int16Array(newLen);
+  let offsetResult = 0;
+  let offsetBuffer = 0;
+  while (offsetResult < out.length) {
+    const nextOffsetBuffer = Math.round((offsetResult + 1) * ratio);
+    let accum = 0, count = 0;
+    for (let i = offsetBuffer; i < nextOffsetBuffer && i < float32Buffer.length; i++) {
+      accum += float32Buffer[i];
+      count++;
+    }
+    const s = Math.max(-1, Math.min(1, count > 0 ? accum / count : 0));
+    out[offsetResult] = s < 0 ? s * 32768 : s * 32767;
+    offsetResult++;
+    offsetBuffer = nextOffsetBuffer;
+  }
+  return out;
+}
+
 async function startLive() {
   if (!ws || ws.readyState !== 1) return alert('Erst verbinden!');
-  ws.send(JSON.stringify({ type: 'start_live', mode: 'live' }));
-  micStream = await navigator.mediaDevices.getUserMedia({ audio: { sampleRate: 16000, channelCount: 1, echoCancellation: true, noiseSuppression: true } });
-  const micCtx = new AudioContext({ sampleRate: 16000 });
-  const src = micCtx.createMediaStreamSource(micStream);
-  processor = micCtx.createScriptProcessor(2048, 1, 1);
-  processor.onaudioprocess = (e) => {
-    if (!liveActive || !ws || ws.readyState !== 1) return;
-    const f32 = e.inputBuffer.getChannelData(0);
-    const i16 = new Int16Array(f32.length);
-    for (let i = 0; i < f32.length; i++) i16[i] = Math.max(-32768, Math.min(32767, f32[i] * 32767));
-    ws.send(i16.buffer);
-  };
-  src.connect(processor);
-  processor.connect(micCtx.destination);
-  liveActive = true;
+  try {
+    // Unlock playback AudioContext directly inside user gesture (required on mobile Chrome!)
+    if (!audioCtx) audioCtx = new (window.AudioContext || window.webkitAudioContext)({ sampleRate: 24000 });
+    if (audioCtx.state === 'suspended') await audioCtx.resume();
+
+    micStream = await navigator.mediaDevices.getUserMedia({
+      audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true, autoGainControl: true }
+    });
+    micCtx = new (window.AudioContext || window.webkitAudioContext)();
+    if (micCtx.state === 'suspended') await micCtx.resume();
+    const nativeRate = micCtx.sampleRate;
+    addLog('tool', 'AUDIO', `Mikrofon aktiv (${nativeRate} Hz → 16000 Hz PCM)`);
+
+    const src = micCtx.createMediaStreamSource(micStream);
+    processor = micCtx.createScriptProcessor(4096, 1, 1);
+    liveActive = true;
+    ws.send(JSON.stringify({ type: 'start_live', mode: 'live' }));
+
+    processor.onaudioprocess = (e) => {
+      if (!liveActive || !ws || ws.readyState !== 1) return;
+      const f32 = e.inputBuffer.getChannelData(0);
+      let sum = 0;
+      for (let i = 0; i < f32.length; i++) sum += f32[i] * f32[i];
+      const rms = Math.min(100, Math.round(Math.sqrt(sum / f32.length) * 450));
+      micBar.style.width = rms + '%';
+      const i16 = downsampleTo16k(f32, nativeRate);
+      ws.send(i16.buffer);
+    };
+    src.connect(processor);
+    processor.connect(micCtx.destination);
+  } catch (err) {
+    stopAudio();
+    addLog('error', 'MIKROFON', err.message || String(err));
+  }
 }
 
 function stopAudio() {
   liveActive = false;
-  if (processor) { processor.disconnect(); processor = null; }
+  micBar.style.width = '0%';
+  stopPlayback();
+  if (processor) { try { processor.disconnect(); } catch (_) {} processor = null; }
+  if (micCtx) { try { micCtx.close(); } catch (_) {} micCtx = null; }
   if (micStream) { micStream.getTracks().forEach(t => t.stop()); micStream = null; }
 }
 

@@ -171,6 +171,7 @@ class GeminiLiveSession:
         self._tool_tasks: set[asyncio.Task[None]] = set()
         self._send_lock = asyncio.Lock()
         self._last_activity = time.monotonic()
+        self._last_state: str = ""
         self.active_model: str = ""
 
     @property
@@ -392,111 +393,129 @@ class GeminiLiveSession:
                 )
 
     async def _response_receiver(self, session: object, model_id: str) -> None:
-        async for response in session.receive():  # type: ignore[attr-defined]
-            if self._stop_event.is_set():
-                return
-
-            self._last_activity = time.monotonic()
-
-            # 1. Usage metadata accounting + hard cap check
-            usage = getattr(response, "usage_metadata", None)
-            if usage is not None:
-                snap: BudgetSnapshot = self.budget_guard.record_gemini_usage_metadata(
-                    model_id, usage
-                )
-                await self.send_json(snap.model_dump())
-                if snap.capped:
-                    logger.warning("Hard monthly budget cap reached ($%.2f)", snap.limit_usd)
-                    await self.send_json(
-                        StatusEvent(
-                            state="fallback",
-                            mode="fallback",
-                            detail=f"Kostendeckel (${snap.limit_usd:.2f}) erreicht – schalte auf 0-€-Fallback.",
-                        ).model_dump()
-                    )
-                    self._stop_event.set()
+        # google-genai's session.receive() stops after every turn_complete/interrupted;
+        # loop continuously until the session is explicitly stopped or closed.
+        while not self._stop_event.is_set():
+            got_any = False
+            async for response in session.receive():  # type: ignore[attr-defined]
+                got_any = True
+                if self._stop_event.is_set():
                     return
 
-            # 2. Server content (audio chunks, transcripts, barge-in interrupt, turn_complete)
-            sc = getattr(response, "server_content", None)
-            if sc is not None:
-                if getattr(sc, "interrupted", False):
-                    await self.send_json(AudioInterruptEvent(reason="barge_in").model_dump())
-                    await self.send_json(
-                        StatusEvent(
-                            state="listening",
-                            mode="live",
-                            model=model_id,
-                            conversation_id=self.agy_bridge.conversation_id,
-                        ).model_dump()
-                    )
+                self._last_activity = time.monotonic()
 
-                in_tr = getattr(sc, "input_transcription", None)
-                if in_tr and getattr(in_tr, "text", None):
-                    await self.send_json(
-                        TranscriptEvent(
-                            role="user",
-                            text=in_tr.text,
-                            final=bool(getattr(in_tr, "finished", False)),
-                        ).model_dump()
+                # 1. Usage metadata accounting + hard cap check
+                usage = getattr(response, "usage_metadata", None)
+                if usage is not None:
+                    snap: BudgetSnapshot = self.budget_guard.record_gemini_usage_metadata(
+                        model_id, usage
                     )
+                    await self.send_json(snap.model_dump())
+                    if snap.capped:
+                        logger.warning("Hard monthly budget cap reached ($%.2f)", snap.limit_usd)
+                        await self.send_json(
+                            StatusEvent(
+                                state="fallback",
+                                mode="fallback",
+                                detail=f"Kostendeckel (${snap.limit_usd:.2f}) erreicht – schalte auf 0-€-Fallback.",
+                            ).model_dump()
+                        )
+                        self._stop_event.set()
+                        return
 
-                out_tr = getattr(sc, "output_transcription", None)
-                if out_tr and getattr(out_tr, "text", None):
-                    await self.send_json(
-                        TranscriptEvent(
-                            role="assistant",
-                            text=out_tr.text,
-                            final=bool(getattr(out_tr, "finished", False)),
-                        ).model_dump()
-                    )
+                # 2. Server content (audio chunks, transcripts, barge-in interrupt, turn_complete)
+                sc = getattr(response, "server_content", None)
+                if sc is not None:
+                    if getattr(sc, "interrupted", False):
+                        self._last_state = "listening"
+                        await self.send_json(AudioInterruptEvent(reason="barge_in").model_dump())
+                        await self.send_json(
+                            StatusEvent(
+                                state="listening",
+                                mode="live",
+                                model=model_id,
+                                conversation_id=self.agy_bridge.conversation_id,
+                                detail="Ich höre zu…",
+                            ).model_dump()
+                        )
 
-                model_turn = getattr(sc, "model_turn", None)
-                if model_turn and getattr(model_turn, "parts", None):
-                    sent_audio = False
-                    for part in model_turn.parts:
-                        inline = getattr(part, "inline_data", None)
-                        if inline and getattr(inline, "data", None):
-                            if not sent_audio:
-                                sent_audio = True
+                    in_tr = getattr(sc, "input_transcription", None)
+                    if in_tr and getattr(in_tr, "text", None):
+                        await self.send_json(
+                            TranscriptEvent(
+                                role="user",
+                                text=in_tr.text,
+                                final=bool(getattr(in_tr, "finished", False)),
+                            ).model_dump()
+                        )
+
+                    out_tr = getattr(sc, "output_transcription", None)
+                    if out_tr and getattr(out_tr, "text", None):
+                        await self.send_json(
+                            TranscriptEvent(
+                                role="assistant",
+                                text=out_tr.text,
+                                final=bool(getattr(out_tr, "finished", False)),
+                            ).model_dump()
+                        )
+
+                    model_turn = getattr(sc, "model_turn", None)
+                    if model_turn and getattr(model_turn, "parts", None):
+                        sent_audio = False
+                        for part in model_turn.parts:
+                            inline = getattr(part, "inline_data", None)
+                            if inline and getattr(inline, "data", None):
+                                if not sent_audio:
+                                    sent_audio = True
+                                    if self._last_state != "speaking":
+                                        self._last_state = "speaking"
+                                        await self.send_json(
+                                            StatusEvent(
+                                                state="speaking",
+                                                mode="live",
+                                                model=model_id,
+                                                conversation_id=self.agy_bridge.conversation_id,
+                                                detail="J.A.R.V.I.S. spricht…",
+                                            ).model_dump()
+                                        )
+                                await self.send_audio(inline.data)
+                            elif getattr(part, "text", None):
                                 await self.send_json(
-                                    StatusEvent(
-                                        state="speaking",
-                                        mode="live",
-                                        model=model_id,
-                                        conversation_id=self.agy_bridge.conversation_id,
+                                    TranscriptEvent(
+                                        role="assistant",
+                                        text=part.text,
+                                        final=False,
                                     ).model_dump()
                                 )
-                            await self.send_audio(inline.data)
-                        elif getattr(part, "text", None):
-                            await self.send_json(
-                                TranscriptEvent(
-                                    role="assistant",
-                                    text=part.text,
-                                    final=False,
-                                ).model_dump()
-                            )
 
-                if getattr(sc, "turn_complete", False):
-                    await self.send_json(
-                        StatusEvent(
-                            state="building" if self._tool_tasks else "listening",
-                            mode="live",
-                            model=model_id,
-                            conversation_id=self.agy_bridge.conversation_id,
-                        ).model_dump()
-                    )
+                    if getattr(sc, "turn_complete", False):
+                        next_state = "building" if self._tool_tasks else "listening"
+                        self._last_state = next_state
+                        await self.send_json(
+                            StatusEvent(
+                                state=next_state,
+                                mode="live",
+                                model=model_id,
+                                conversation_id=self.agy_bridge.conversation_id,
+                                detail="Werkbank arbeitet…" if self._tool_tasks else "J.A.R.V.I.S. hört zu",
+                            ).model_dump()
+                        )
 
-            # 3. Tool calls -> ALWAYS run asynchronously so live audio & barge-in NEVER block!
-            tool_call = getattr(response, "tool_call", None)
-            if tool_call and getattr(tool_call, "function_calls", None):
-                for call in tool_call.function_calls:
-                    task = asyncio.create_task(
-                        self._run_tool_nonblocking(session, call, model_id),
-                        name=f"live-tool-{getattr(call, 'name', 'unknown')}",
-                    )
-                    self._tool_tasks.add(task)
-                    task.add_done_callback(self._tool_tasks.discard)
+                # 3. Tool calls -> ALWAYS run asynchronously so live audio & barge-in NEVER block!
+                tool_call = getattr(response, "tool_call", None)
+                if tool_call and getattr(tool_call, "function_calls", None):
+                    for call in tool_call.function_calls:
+                        logger.info("Dispatching NON_BLOCKING live tool: %s", getattr(call, "name", "?"))
+                        task = asyncio.create_task(
+                            self._run_tool_nonblocking(session, call, model_id),
+                            name=f"live-tool-{getattr(call, 'name', 'unknown')}",
+                        )
+                        self._tool_tasks.add(task)
+                        task.add_done_callback(self._tool_tasks.discard)
+
+            if not got_any:
+                # Underlying WebSocket closed cleanly
+                return
 
     async def _run_tool_nonblocking(self, session: object, call: object, model_id: str) -> None:
         """Execute a tool in the background and push its FunctionResponse when done."""
