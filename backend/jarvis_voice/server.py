@@ -4,15 +4,19 @@ from __future__ import annotations
 
 import asyncio
 import hmac
+import io
 import json
 import logging
 import time
+import wave
 from collections import defaultdict, deque
 from pathlib import Path
 from typing import Optional
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request, WebSocket, WebSocketDisconnect
-from fastapi.responses import HTMLResponse
+from fastapi.responses import HTMLResponse, Response
+from google import genai
+from google.genai import types as genai_types
 from pydantic import BaseModel
 
 from . import __version__
@@ -48,6 +52,36 @@ class SetupSaveBody(BaseModel):
     code: str
     gemini_api_key: str
     monthly_budget_usd: Optional[float] = None
+
+
+class VoiceSelectBody(BaseModel):
+    voice_name: str
+
+
+AVAILABLE_VOICES: list[dict[str, str]] = [
+    {"name": "Orus", "label": "Orus — ruhig, bestimmt, tief (J.A.R.V.I.S.-Favorit)"},
+    {"name": "Iapetus", "label": "Iapetus — sehr klar & präzise"},
+    {"name": "Alnilam", "label": "Alnilam — souverän & kraftvoll"},
+    {"name": "Schedar", "label": "Schedar — gleichmäßig & professionell"},
+    {"name": "Enceladus", "label": "Enceladus — weich & entspannt tief"},
+    {"name": "Umbriel", "label": "Umbriel — locker & angenehm"},
+    {"name": "Charon", "label": "Charon — informativ & sachlich"},
+    {"name": "Fenrir", "label": "Fenrir — dynamisch & energiegeladen"},
+    {"name": "Puck", "label": "Puck — frisch & lebhaft"},
+    {"name": "Kore", "label": "Kore — weiblich, klar (F.R.I.D.A.Y.-Style)"},
+    {"name": "Aoede", "label": "Aoede — weiblich, warm"},
+]
+VALID_VOICE_NAMES = {v["name"] for v in AVAILABLE_VOICES}
+
+
+def _pcm24k_to_wav(pcm_bytes: bytes) -> bytes:
+    buf = io.BytesIO()
+    with wave.open(buf, "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(24000)
+        wf.writeframes(pcm_bytes)
+    return buf.getvalue()
 
 
 def _token_matches(expected: str, supplied: Optional[str]) -> bool:
@@ -150,6 +184,74 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
             "conversation_id": agy_bridge.conversation_id,
             "items": agy_bridge.recent_history(),
         }
+
+    @app.get("/api/voices", dependencies=[Depends(verify_http_token)])
+    async def list_voices() -> dict:
+        return {"current": cfg.voice_name, "voices": AVAILABLE_VOICES}
+
+    @app.post("/api/voice/select", dependencies=[Depends(verify_http_token)])
+    async def select_voice(body: VoiceSelectBody) -> dict:
+        name = body.voice_name.strip()
+        if name not in VALID_VOICE_NAMES:
+            raise HTTPException(status_code=400, detail=f"Unbekannte Stimme: {name}")
+        cfg.voice_name = name
+        update_env_file(cfg.target_env_file, {"JARVIS_VOICE_NAME": name})
+        logger.info("Voice switched to %s", name)
+        return {"ok": True, "voice": name}
+
+    @app.get("/api/voice/preview", dependencies=[Depends(verify_http_token)])
+    async def preview_voice(voice: str = Query(...)) -> Response:
+        name = voice.strip()
+        if name not in VALID_VOICE_NAMES:
+            raise HTTPException(status_code=400, detail=f"Unbekannte Stimme: {name}")
+        if not cfg.has_gemini_key:
+            raise HTTPException(status_code=400, detail="Kein GEMINI_API_KEY konfiguriert")
+
+        client = genai.Client(
+            api_key=cfg.gemini_api_key,
+            http_options={"api_version": "v1beta"},
+        )
+        live_cfg = genai_types.LiveConnectConfig(
+            response_modalities=["AUDIO"],
+            speech_config=genai_types.SpeechConfig(
+                voice_config=genai_types.VoiceConfig(
+                    prebuilt_voice_config=genai_types.PrebuiltVoiceConfig(voice_name=name)
+                )
+            ),
+            system_instruction=genai_types.Content(
+                parts=[
+                    genai_types.Part.from_text(
+                        text="Sprich exakt den folgenden deutschen Satz ruhig und souverän nach, ohne Zusätze."
+                    )
+                ]
+            ),
+        )
+        pcm_chunks: list[bytes] = []
+        async with client.aio.live.connect(model=cfg.live_model, config=live_cfg) as session:
+            await session.send_client_content(
+                turns=[
+                    {
+                        "role": "user",
+                        "parts": [
+                            {
+                                "text": "Guten Tag, Boss. Alle Systeme im Haus laufen im grünen Bereich. Womit legen wir los?"
+                            }
+                        ],
+                    }
+                ],
+                turn_complete=True,
+            )
+            async for resp in session.receive():
+                sc = getattr(resp, "server_content", None)
+                if sc and getattr(sc, "model_turn", None):
+                    for part in sc.model_turn.parts:
+                        inline = getattr(part, "inline_data", None)
+                        if inline and getattr(inline, "data", None):
+                            pcm_chunks.append(inline.data)
+
+        if not pcm_chunks:
+            raise HTTPException(status_code=502, detail="Keine Audio-Antwort erhalten")
+        return Response(content=_pcm24k_to_wav(b"".join(pcm_chunks)), media_type="audio/wav")
 
     @app.get("/", response_class=HTMLResponse)
     async def web_hud() -> HTMLResponse:

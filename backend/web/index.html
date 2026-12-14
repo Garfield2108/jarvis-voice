@@ -57,11 +57,11 @@
     .orb.speaking { border-color: var(--cyan); transform: scale(1.06); }
     .orb.building { border-color: var(--amber); box-shadow: 0 0 46px rgba(245,158,11,0.5); }
     .row { display: flex; gap: 8px; flex-wrap: wrap; }
-    input, button {
+    input, button, select {
       border-radius: 10px; border: 1px solid var(--border); background: #071021;
       color: var(--text); padding: 10px 12px; font-size: 0.92rem;
     }
-    input { flex: 1; }
+    input, select { flex: 1; }
     button { cursor: pointer; font-weight: 600; }
     button.primary { background: #0e3a53; border-color: var(--cyan); color: #e0f9ff; }
     button.danger { background: #451219; border-color: var(--red); color: #fee2e2; }
@@ -109,6 +109,16 @@
         <button id="newConvBtn">Neue Session</button>
         <button id="stopBtn" class="danger">Live Stop</button>
       </div>
+      <div style="border-top:1px solid var(--border);padding-top:10px;display:flex;flex-direction:column;gap:8px;">
+        <div style="font-size:0.75rem;letter-spacing:0.12em;color:var(--muted);">J.A.R.V.I.S. STIMME TESTEN &amp; WÄHLEN</div>
+        <div class="row">
+          <select id="voiceSelect"></select>
+        </div>
+        <div class="row">
+          <button id="previewVoiceBtn" type="button">▶ Anhören</button>
+          <button id="saveVoiceBtn" class="primary" type="button">Stimme speichern</button>
+        </div>
+      </div>
       <div id="approvalSlot"></div>
     </section>
     <section class="card">
@@ -134,6 +144,65 @@ const statusDetail = document.getElementById('statusDetail');
 const logEl = document.getElementById('log');
 const budgetPill = document.getElementById('budgetPill');
 const approvalSlot = document.getElementById('approvalSlot');
+const voiceSelect = document.getElementById('voiceSelect');
+const previewVoiceBtn = document.getElementById('previewVoiceBtn');
+const saveVoiceBtn = document.getElementById('saveVoiceBtn');
+let previewAudio = null;
+
+async function loadVoices() {
+  const token = tokenInput.value.trim();
+  if (!token) return;
+  try {
+    const res = await fetch('/api/voices', { headers: { 'Authorization': 'Bearer ' + token } });
+    if (!res.ok) return;
+    const data = await res.json();
+    voiceSelect.innerHTML = '';
+    for (const v of data.voices) {
+      const opt = document.createElement('option');
+      opt.value = v.name;
+      opt.textContent = v.label;
+      if (v.name === data.current) opt.selected = true;
+      voiceSelect.appendChild(opt);
+    }
+  } catch (_) {}
+}
+
+previewVoiceBtn.onclick = async () => {
+  const token = tokenInput.value.trim();
+  const v = voiceSelect.value;
+  if (!token || !v) return alert('Bitte zuerst verbinden!');
+  previewVoiceBtn.disabled = true;
+  previewVoiceBtn.textContent = 'Lädt…';
+  try {
+    const res = await fetch(`/api/voice/preview?voice=${encodeURIComponent(v)}`, {
+      headers: { 'Authorization': 'Bearer ' + token }
+    });
+    if (!res.ok) throw new Error('HTTP ' + res.status);
+    const blob = await res.blob();
+    if (previewAudio) { previewAudio.pause(); }
+    previewAudio = new Audio(URL.createObjectURL(blob));
+    await previewAudio.play();
+  } catch (e) {
+    addLog('error', 'STIMMEN-TEST', e.message || String(e));
+  } finally {
+    previewVoiceBtn.disabled = false;
+    previewVoiceBtn.textContent = '▶ Anhören';
+  }
+};
+
+saveVoiceBtn.onclick = async () => {
+  const token = tokenInput.value.trim();
+  const v = voiceSelect.value;
+  if (!token || !v) return;
+  const res = await fetch('/api/voice/select', {
+    method: 'POST',
+    headers: { 'Authorization': 'Bearer ' + token, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ voice_name: v })
+  });
+  if (res.ok) {
+    addLog('tool', 'STIMME', `Neue J.A.R.V.I.S.-Stimme gespeichert: ${v} (ab nächster Live-Session aktiv)`);
+  }
+};
 
 let lastTranscriptEl = null;
 let lastTranscriptRole = null;
@@ -176,6 +245,7 @@ function connect() {
   ws.onopen = () => {
     ws.send(JSON.stringify({ type: 'auth', token }));
     addLog('tool', 'SYSTEM', 'Mit J.A.R.V.I.S. Voice-Bridge verbunden');
+    loadVoices();
   };
   ws.onclose = () => { stopAudio(); orb.textContent = 'OFFLINE'; orb.className = 'orb'; };
   ws.onmessage = (ev) => {

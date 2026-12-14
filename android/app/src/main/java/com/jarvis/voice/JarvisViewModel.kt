@@ -1,6 +1,8 @@
 package com.jarvis.voice
 
 import android.app.Application
+import android.content.Context
+import android.os.PowerManager
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.jarvis.voice.audio.FallbackVoiceEngine
@@ -10,10 +12,13 @@ import com.jarvis.voice.data.JarvisPrefs
 import com.jarvis.voice.net.JarvisSocketListener
 import com.jarvis.voice.net.JarvisWebSocketClient
 import com.jarvis.voice.service.WakeWordService
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.launch
 import org.json.JSONObject
 
 data class BudgetUi(
@@ -106,6 +111,24 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application),
 
     @Volatile
     private var pendingAutoStartLive = false
+    private var reconnectJob: Job? = null
+    private var liveWakeLock: PowerManager.WakeLock? = null
+
+    private fun acquireLiveWakeLock() {
+        if (liveWakeLock?.isHeld == true) return
+        val pm = appContext.getSystemService(Context.POWER_SERVICE) as PowerManager
+        liveWakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "jarvis:live_voice").apply {
+            setReferenceCounted(false)
+            acquire(30 * 60 * 1000L) // max 30 min safety timeout
+        }
+    }
+
+    private fun releaseLiveWakeLock() {
+        runCatching {
+            if (liveWakeLock?.isHeld == true) liveWakeLock?.release()
+        }
+        liveWakeLock = null
+    }
 
     init {
         if (prefs.bridgeToken.isNotBlank()) {
@@ -195,6 +218,7 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application),
 
         // Release mic from background wake-word service before capturing live voice
         WakeWordService.pauseMic(appContext)
+        acquireLiveWakeLock()
 
         val useFallback = _ui.value.preferFallback || _ui.value.budget.capped || _ui.value.mode == "fallback"
         if (useFallback) {
@@ -222,6 +246,7 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application),
     }
 
     fun stopVoiceSession() {
+        releaseLiveWakeLock()
         audioEngine.stopCapture()
         audioEngine.interruptPlayback()
         fallbackEngine.stopListening()
@@ -270,6 +295,8 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application),
     // --- JarvisSocketListener ---
 
     override fun onConnected(routeLabel: String) {
+        reconnectJob?.cancel()
+        reconnectJob = null
         _ui.update {
             it.copy(
                 connected = true,
@@ -286,6 +313,7 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application),
     }
 
     override fun onDisconnected(reason: String) {
+        releaseLiveWakeLock()
         audioEngine.stopCapture()
         _ui.update {
             it.copy(
@@ -293,11 +321,20 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application),
                 liveSessionActive = false,
                 voiceState = "error",
                 amplitude = 0f,
-                detail = "Offline: $reason"
+                detail = "Offline: $reason (verbinde neu…)"
             )
         }
         if (_ui.value.wakeWordEnabled) {
             WakeWordService.resumeMic(appContext)
+        }
+        // Auto-reconnect seamlessly on network handoff (Wi-Fi <-> 5G)
+        if (prefs.bridgeToken.isNotBlank() && reconnectJob?.isActive != true) {
+            reconnectJob = viewModelScope.launch {
+                delay(4_000L)
+                if (!_ui.value.connected) {
+                    connect()
+                }
+            }
         }
     }
 
@@ -403,6 +440,8 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application),
     }
 
     override fun onCleared() {
+        reconnectJob?.cancel()
+        releaseLiveWakeLock()
         audioEngine.release()
         fallbackEngine.release()
         wsClient.disconnect()
