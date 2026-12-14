@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import hmac
 import io
 import json
@@ -385,6 +386,67 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
             "live_ready": cfg.has_gemini_key,
             "monthly_budget_usd": budget_guard.monthly_budget_usd,
         }
+
+    # --- One-time PIN-protected Play Store upload keystore handoff (/keystore) ---
+    keystore_code_file = cfg.data_dir / "keystore_code.txt"
+
+    def _verify_keystore_code(supplied: str) -> None:
+        if not keystore_code_file.is_file():
+            raise HTTPException(status_code=403, detail="Keystore-Übergabe ist gesperrt.")
+        expected = keystore_code_file.read_text(encoding="utf-8").strip()
+        if not _token_matches(expected, supplied):
+            raise HTTPException(status_code=401, detail="Ungültiger Einmal-Code.")
+
+    @app.get("/keystore", response_class=HTMLResponse)
+    async def keystore_page() -> HTMLResponse:
+        if not keystore_code_file.is_file():
+            return HTMLResponse(
+                "<body style='background:#050a14;color:#e2e8f0;font-family:sans-serif;padding:24px'>"
+                "<h2>Keystore-Übergabe gesperrt</h2></body>",
+                status_code=403,
+            )
+        return HTMLResponse((WEB_DIR / "keystore.html").read_text(encoding="utf-8"))
+
+    @app.post("/api/keystore/unlock")
+    async def keystore_unlock(body: SetupUnlockBody, request: Request) -> dict:
+        ip = _client_ip(request.headers, request.client.host if request.client else None)
+        _check_rate_limit(ip)
+        try:
+            _verify_keystore_code(body.code)
+        except HTTPException as exc:
+            if exc.status_code == 401:
+                _record_auth_failure(ip)
+            raise
+
+        ks_file = Path.home() / ".gemini" / "jarvis-upload.keystore"
+        ks_env = Path.home() / ".gemini" / "jarvis-upload.env"
+        if not ks_file.is_file() or not ks_env.is_file():
+            raise HTTPException(status_code=404, detail="Upload-Keystore noch nicht erzeugt.")
+
+        env_vals: dict[str, str] = {}
+        for line in ks_env.read_text(encoding="utf-8").splitlines():
+            if "=" in line and not line.strip().startswith("#"):
+                k, v = line.split("=", 1)
+                env_vals[k.strip()] = v.strip()
+
+        b64 = base64.b64encode(ks_file.read_bytes()).decode("ascii")
+        return {
+            "ok": True,
+            "secrets": {
+                "ANDROID_KEYSTORE_BASE64": b64,
+                "ANDROID_KEYSTORE_PASSWORD": env_vals.get("ANDROID_KEYSTORE_PASSWORD", ""),
+                "ANDROID_KEY_ALIAS": env_vals.get("ANDROID_KEY_ALIAS", "jarvis-upload"),
+                "ANDROID_KEY_PASSWORD": env_vals.get("ANDROID_KEY_PASSWORD", ""),
+            },
+        }
+
+    @app.post("/api/keystore/lock")
+    async def keystore_lock(body: SetupUnlockBody) -> dict:
+        _verify_keystore_code(body.code)
+        if keystore_code_file.is_file():
+            keystore_code_file.unlink()
+        logger.info("Keystore handoff page permanently locked.")
+        return {"ok": True}
 
     @app.websocket("/ws")
     async def voice_ws(ws: WebSocket, token: Optional[str] = Query(default=None)) -> None:
