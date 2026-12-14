@@ -24,6 +24,7 @@ from .agy_bridge import AgyBridge
 from .budget_guard import BudgetGuard
 from .config import Settings, load_settings, update_env_file
 from .gemini_live import GeminiLiveSession
+from .google_fast import FastGoogleClient
 from .ha_fast import FastHomeAssistant
 from .protocol import (
     ApprovalRequestEvent,
@@ -130,12 +131,14 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
         timeout_sec=cfg.agy_timeout_sec,
     )
     ha_fast = FastHomeAssistant()
+    google_fast = FastGoogleClient()
 
     app = FastAPI(title="J.A.R.V.I.S. Voice Bridge", version=__version__)
     app.state.settings = cfg
     app.state.budget_guard = budget_guard
     app.state.agy_bridge = agy_bridge
     app.state.ha_fast = ha_fast
+    app.state.google_fast = google_fast
 
     # Sliding-window brute-force guard for public HTTPS/WSS tunnel exposure
     auth_failures: dict[str, deque[float]] = defaultdict(deque)
@@ -407,6 +410,7 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
             budget_guard=budget_guard,
             agy_bridge=agy_bridge,
             ha_fast=ha_fast,
+            google_fast=google_fast,
             send_audio=send_audio_safe,
             send_json=send_json_safe,
         )

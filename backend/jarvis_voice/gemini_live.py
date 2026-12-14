@@ -13,6 +13,7 @@ from google.genai import types
 from .agy_bridge import AgyBridge
 from .budget_guard import BudgetGuard
 from .config import Settings
+from .google_fast import FastGoogleClient
 from .ha_fast import FastHomeAssistant
 from .protocol import (
     ApprovalRequestEvent,
@@ -34,11 +35,13 @@ WICHTIGE REGELN FÜR SPRACHGESPRÄCHE:
 1. Halte deine gesprochenen Antworten kurz und auf den Punkt (typisch 1–3 Sätze). Lies NIEMALS langen Code, YAML oder lange Tabellen vor – verweise dafür kurz aufs Display.
 2. Für schnelle Fragen zum Zuhause („Wie geht es meinem Zuhause?“, Zimmer-Temperaturen, Türen, Lichter, Serverraum, Wasser, Anwesenheit) nutze IMMER zuerst `get_home_summary` — dort stehen alle echten Raum-Temperaturen (`zimmer_temperaturen_ist_und_soll`) mit `ist_c` (aktuelle Ist-Temperatur!) und `soll_c` (Soll-Wert)! Nenne bei Temperaturfragen IMMER zuerst die Ist-Temperatur (`ist_c`), nicht den Soll-Wert!
 3. Für einzelne andere Sensoren/Geräte nutze `search_ha_entities` und `call_ha_service` (<0,3s).
-4. NUR für echtes Bauen, Programmieren, Dateien ändern, Dashboards/Automationen erstellen, Google Kalender/Mails oder tiefe Recherche nutze `ask_jarvis_workbench`!
+4. Für Google Drive, Google Kalender, Gmail und Tagesbriefing nutze die schnellen Google-Tools (`google_drive_list`, `google_drive_search`, `google_drive_read`, `google_daily_briefing`, `google_gmail_search`)!
+   - WICHTIG zu Google Drive: Du hast vollen **Lese- und Suchzugriff** (`drive.readonly`) auf Andys Google Drive! Nur das **Hochladen / Ablegen** neuer Dateien in Google Drive ist noch nicht freigeschaltet — weise Andy ehrlich darauf hin, dass Lesen/Suchen sofort geht und Schreiben auf Wunsch per OAuth-Upgrade ergänzt werden kann.
+5. Für echtes Bauen, Programmieren, Dateien/PDFs lokal erstellen, Dashboards/Automationen erstellen, GitHub oder tiefe Web-Recherche nutze `ask_jarvis_workbench`!
    - Sag Andy vorher in einem kurzen Satz Bescheid (z. B. „Ich starte das im Hintergrund auf der Werkbank, Boss – du kannst gerne weiterreden.“).
    - Das Tool läuft asynchron im Hintergrund; du bleibst währenddessen voll ansprechbar!
-5. Wenn eine Aktion riskant ist (Neustart Home Assistant/Server, Löschen von Dateien/Automationen, Alarmsirene, Haustür aufschließen, Tailscale), nutze `ask_jarvis_workbench` mit `requires_approval=true`.
-6. Wenn Andy nach seinem Budget oder Verbrauch fragt, nutze `get_budget_status` und weise darauf hin, ob er im kostenlosen Free Tier (0 € echt) ist.
+6. Wenn eine Aktion riskant ist (Neustart Home Assistant/Server, Löschen von Dateien/Automationen, Alarmsirene, Haustür aufschließen, Tailscale), nutze `ask_jarvis_workbench` mit `requires_approval=true`.
+7. Wenn Andy nach seinem Budget oder Verbrauch fragt, nutze `get_budget_status` und weise darauf hin, ob er im kostenlosen Free Tier (0 € echt) ist.
 """.strip()
 
 
@@ -132,12 +135,80 @@ def _build_live_tools() -> list[types.Tool]:
         behavior=nb,
     )
 
+    google_drive_list = types.FunctionDeclaration(
+        name="google_drive_list",
+        description="Listet Dateien und Ordner in Andys Google Drive auf (Standard: Hauptordner 'root' oder eine folder_id).",
+        parameters=types.Schema(
+            type=types.Type.OBJECT,
+            properties={
+                "folder_id": types.Schema(type=types.Type.STRING, description="Ordner-ID oder 'root'"),
+            },
+        ),
+        behavior=nb,
+    )
+
+    google_drive_search = types.FunctionDeclaration(
+        name="google_drive_search",
+        description="Sucht Dateien und Ordner in Andys Google Drive nach Dateiname oder Volltext.",
+        parameters=types.Schema(
+            type=types.Type.OBJECT,
+            properties={
+                "name_contains": types.Schema(type=types.Type.STRING, description="Teil des Dateinamens"),
+                "full_text": types.Schema(type=types.Type.STRING, description="Suchbegriff im Inhalt"),
+            },
+        ),
+        behavior=nb,
+    )
+
+    google_drive_read = types.FunctionDeclaration(
+        name="google_drive_read",
+        description="Liest Textinhalt aus einer Google-Drive-Datei (Google Docs, Text, Markdown, CSV) anhand der file_id.",
+        parameters=types.Schema(
+            type=types.Type.OBJECT,
+            properties={
+                "file_id": types.Schema(type=types.Type.STRING, description="Google-Drive-Datei-ID"),
+            },
+            required=["file_id"],
+        ),
+        behavior=nb,
+    )
+
+    google_daily_briefing = types.FunctionDeclaration(
+        name="google_daily_briefing",
+        description="Gibt blitzschnell Andys Google-Kalender-Termine und wichtige ungelesene E-Mails für heute/morgen zurück.",
+        parameters=types.Schema(
+            type=types.Type.OBJECT,
+            properties={
+                "hours": types.Schema(type=types.Type.INTEGER, description="Zeitraum in Stunden (Standard 24)"),
+            },
+        ),
+        behavior=nb,
+    )
+
+    google_gmail_search = types.FunctionDeclaration(
+        name="google_gmail_search",
+        description="Durchsucht Andys Gmail-Postfach (z. B. 'is:unread', 'from:...', 'Rechnung').",
+        parameters=types.Schema(
+            type=types.Type.OBJECT,
+            properties={
+                "query": types.Schema(type=types.Type.STRING, description="Gmail-Suchabfrage"),
+            },
+            required=["query"],
+        ),
+        behavior=nb,
+    )
+
     return [
         types.Tool(
             function_declarations=[
                 get_home_summary,
                 search_ha_entities,
                 call_ha_service,
+                google_drive_list,
+                google_drive_search,
+                google_drive_read,
+                google_daily_briefing,
+                google_gmail_search,
                 ask_workbench,
                 get_budget,
                 reset_session,
@@ -155,6 +226,7 @@ class GeminiLiveSession:
         budget_guard: BudgetGuard,
         agy_bridge: AgyBridge,
         ha_fast: FastHomeAssistant,
+        google_fast: FastGoogleClient,
         send_audio: Callable[[bytes], Awaitable[None]],
         send_json: Callable[[dict], Awaitable[None]],
     ) -> None:
@@ -162,6 +234,7 @@ class GeminiLiveSession:
         self.budget_guard = budget_guard
         self.agy_bridge = agy_bridge
         self.ha_fast = ha_fast
+        self.google_fast = google_fast
         self.send_audio = send_audio
         self.send_json = send_json
 
@@ -591,6 +664,84 @@ class GeminiLiveSession:
             try:
                 res = await self.ha_fast.call_service(dom, srv, eid)
                 return types.FunctionResponse(id=call_id, name=name, scheduling=sched, response=res)
+            except Exception as exc:
+                return types.FunctionResponse(id=call_id, name=name, scheduling=sched, response={"error": str(exc)})
+
+        if name == "google_drive_list":
+            fid = str(args.get("folder_id") or "root").strip()
+            await self.send_json(
+                WorkbenchEvent(kind="tool", title="Google Drive", detail=f"Ordner auflisten: {fid}").model_dump()
+            )
+            try:
+                files = await self.google_fast.drive_list_folder(folder_id=fid, max_results=20)
+                compact = [
+                    {"id": f.get("id"), "name": f.get("name"), "mimeType": f.get("mimeType"), "modifiedTime": f.get("modifiedTime")}
+                    for f in files
+                ]
+                await self.send_json(
+                    WorkbenchEvent(
+                        kind="output",
+                        title="Google Drive",
+                        detail="\n".join(f"• {f['name']}" for f in compact[:15]) or "(leer)",
+                    ).model_dump()
+                )
+                return types.FunctionResponse(id=call_id, name=name, scheduling=sched, response={"files": compact})
+            except Exception as exc:
+                return types.FunctionResponse(id=call_id, name=name, scheduling=sched, response={"error": str(exc)})
+
+        if name == "google_drive_search":
+            nc = str(args.get("name_contains") or "").strip()
+            ft = str(args.get("full_text") or "").strip()
+            await self.send_json(
+                WorkbenchEvent(kind="tool", title="Google Drive Suche", detail=nc or ft).model_dump()
+            )
+            try:
+                files = await self.google_fast.drive_search(name_contains=nc, full_text=ft, max_results=15)
+                compact = [
+                    {"id": f.get("id"), "name": f.get("name"), "mimeType": f.get("mimeType"), "modifiedTime": f.get("modifiedTime")}
+                    for f in files
+                ]
+                await self.send_json(
+                    WorkbenchEvent(
+                        kind="output",
+                        title="Drive-Treffer",
+                        detail="\n".join(f"• {f['name']}" for f in compact[:12]) or "Keine Treffer",
+                    ).model_dump()
+                )
+                return types.FunctionResponse(id=call_id, name=name, scheduling=sched, response={"files": compact})
+            except Exception as exc:
+                return types.FunctionResponse(id=call_id, name=name, scheduling=sched, response={"error": str(exc)})
+
+        if name == "google_drive_read":
+            fid = str(args.get("file_id") or "").strip()
+            await self.send_json(
+                WorkbenchEvent(kind="tool", title="Google Drive Lesen", detail=fid).model_dump()
+            )
+            try:
+                res = await self.google_fast.drive_read_text(file_id=fid, max_chars=4000)
+                return types.FunctionResponse(id=call_id, name=name, scheduling=sched, response=res)
+            except Exception as exc:
+                return types.FunctionResponse(id=call_id, name=name, scheduling=sched, response={"error": str(exc)})
+
+        if name == "google_daily_briefing":
+            hrs = int(args.get("hours") or 24)
+            await self.send_json(
+                WorkbenchEvent(kind="tool", title="Google Briefing", detail=f"Nächste {hrs}h").model_dump()
+            )
+            try:
+                res = await self.google_fast.daily_briefing(hours=hrs)
+                return types.FunctionResponse(id=call_id, name=name, scheduling=sched, response=res)
+            except Exception as exc:
+                return types.FunctionResponse(id=call_id, name=name, scheduling=sched, response={"error": str(exc)})
+
+        if name == "google_gmail_search":
+            q = str(args.get("query") or "in:inbox").strip()
+            await self.send_json(
+                WorkbenchEvent(kind="tool", title="Gmail-Suche", detail=q).model_dump()
+            )
+            try:
+                msgs = await self.google_fast.gmail_search(query=q, max_results=8)
+                return types.FunctionResponse(id=call_id, name=name, scheduling=sched, response={"messages": msgs})
             except Exception as exc:
                 return types.FunctionResponse(id=call_id, name=name, scheduling=sched, response={"error": str(exc)})
 
