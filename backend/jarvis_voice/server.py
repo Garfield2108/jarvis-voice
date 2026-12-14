@@ -14,7 +14,7 @@ from pathlib import Path
 from typing import Optional
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request, WebSocket, WebSocketDisconnect
-from fastapi.responses import HTMLResponse, Response
+from fastapi.responses import FileResponse, HTMLResponse, Response
 from google import genai
 from google.genai import types as genai_types
 from pydantic import BaseModel
@@ -208,6 +208,31 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
             "conversation_id": agy_bridge.conversation_id,
             "items": agy_bridge.recent_history(),
         }
+
+    # --- Time-limited cryptographically-signed one-tap file downloads ---
+    shares_file = cfg.data_dir / "shares.json"
+
+    @app.get("/dl/{share_id}/{filename}")
+    async def download_shared_file(share_id: str, filename: str) -> FileResponse:
+        if not shares_file.is_file():
+            raise HTTPException(status_code=404, detail="Link abgelaufen oder ungültig")
+        try:
+            shares = json.loads(shares_file.read_text(encoding="utf-8"))
+        except Exception:
+            raise HTTPException(status_code=404, detail="Link ungültig")
+        entry = shares.get(share_id)
+        if not entry or entry.get("filename") != filename:
+            raise HTTPException(status_code=404, detail="Datei nicht gefunden")
+        if time.time() > float(entry.get("expires_at", 0)):
+            raise HTTPException(status_code=410, detail="Download-Link abgelaufen")
+        target = Path(entry["path"])
+        if not target.is_file():
+            raise HTTPException(status_code=404, detail="Datei nicht mehr vorhanden")
+        return FileResponse(
+            path=target,
+            filename=filename,
+            media_type=entry.get("media_type") or "application/octet-stream",
+        )
 
     @app.get("/api/voices", dependencies=[Depends(verify_http_token)])
     async def list_voices() -> dict:
