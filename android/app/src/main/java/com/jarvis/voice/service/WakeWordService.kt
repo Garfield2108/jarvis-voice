@@ -258,7 +258,7 @@ class WakeWordService : Service() {
                 PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
             )
             val builder = NotificationCompat.Builder(context, CHANNEL_ID)
-                .setSmallIcon(R.drawable.ic_jarvis_launcher)
+                .setSmallIcon(R.drawable.ic_jarvis_notification)
                 .setContentTitle(if (liveActive) "J.A.R.V.I.S. im Gespräch" else "J.A.R.V.I.S. bereit")
                 .setContentText(text)
                 .setOngoing(true)
@@ -296,7 +296,7 @@ class WakeWordService : Service() {
                     PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
                 )
                 val n = NotificationCompat.Builder(context, ALERT_CHANNEL_ID)
-                    .setSmallIcon(R.drawable.ic_jarvis_launcher)
+                    .setSmallIcon(R.drawable.ic_jarvis_notification)
                     .setContentTitle(title)
                     .setContentText(body)
                     .setAutoCancel(true)
