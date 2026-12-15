@@ -51,6 +51,7 @@ WICHTIGE REGELN FÜR SPRACHGESPRÄCHE:
    - Das Tool läuft asynchron im Hintergrund; du bleibst währenddessen voll ansprechbar!
 6. Wenn eine Aktion riskant ist (Neustart Home Assistant/Server, Löschen von Dateien/Automationen, Alarmsirene, Haustür aufschließen, Tailscale), nutze `ask_jarvis_workbench` mit `requires_approval=true`.
 7. Wenn Andy nach seinem Budget oder Verbrauch fragt, nutze `get_budget_status` und weise darauf hin, ob er im kostenlosen Free Tier (0 € echt) ist.
+8. Wenn Andy sich verabschiedet oder das Gespräch beenden will (z. B. „Danke Jarvis, das war's“, „Ende“, „Standby“, „Tschüss“, „Schlafmodus“), verabschiede dich kurz (z. B. „Jederzeit, Boss.“) und rufe `end_voice_session` auf, damit die App sauber zurück in den „Hey Jarvis“-Standby geht.
 """.strip()
 
 
@@ -280,6 +281,13 @@ def _build_live_tools() -> list[types.Tool]:
         behavior=nb,
     )
 
+    end_voice_session = types.FunctionDeclaration(
+        name="end_voice_session",
+        description="Beendet die aktive Live-Sprachsession und schaltet das Handy sauber zurück in den „Hey Jarvis“-Standby.",
+        parameters=types.Schema(type=types.Type.OBJECT, properties={}),
+        behavior=nb,
+    )
+
     return [
         types.Tool(
             function_declarations=[
@@ -299,6 +307,7 @@ def _build_live_tools() -> list[types.Tool]:
                 ask_workbench,
                 get_budget,
                 reset_session,
+                end_voice_session,
             ]
         )
     ]
@@ -958,6 +967,19 @@ class GeminiLiveSession:
                 name=name,
                 scheduling=sched,
                 response={"status": "reset_ok"},
+            )
+
+        if name == "end_voice_session":
+            async def _delayed_standby() -> None:
+                await asyncio.sleep(3.0)
+                self._stop_event.set()
+
+            asyncio.create_task(_delayed_standby(), name="live-delayed-standby")
+            return types.FunctionResponse(
+                id=call_id,
+                name=name,
+                scheduling=types.FunctionResponseScheduling.SILENT,
+                response={"status": "entering_standby"},
             )
 
         if name == "ask_jarvis_workbench":

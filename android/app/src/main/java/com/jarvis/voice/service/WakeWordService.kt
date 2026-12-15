@@ -16,9 +16,9 @@ import android.media.MediaRecorder
 import android.media.ToneGenerator
 import android.os.Build
 import android.os.IBinder
-import android.os.PowerManager
 import android.util.Log
 import androidx.core.app.NotificationCompat
+import com.jarvis.voice.JarvisSessionManager
 import com.jarvis.voice.MainActivity
 import com.jarvis.voice.R
 import com.jarvis.voice.audio.OpenWakeWordEngine
@@ -34,7 +34,9 @@ import kotlinx.coroutines.launch
 
 /**
  * Foreground Service keeping local "Hey Jarvis" wake word detection active even with screen off.
- * Pauses its own microphone capture automatically while a Live voice session is active.
+ * When triggered, it cleanly releases the wake-word AudioRecord and starts the live Gemini Voice
+ * session directly via JarvisSessionManager — works 100% hands-free in background on Android 15/16
+ * without relying on blocked background Activity launches!
  */
 class WakeWordService : Service() {
 
@@ -46,14 +48,19 @@ class WakeWordService : Service() {
     override fun onCreate() {
         super.onCreate()
         prefs = JarvisPrefs(this)
-        createNotificationChannel()
+        createNotificationChannels(this)
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
             ACTION_STOP -> {
+                JarvisSessionManager.getInstance(applicationContext).stopVoiceSession()
                 stopSelf()
                 return START_NOT_STICKY
+            }
+            ACTION_STOP_LIVE -> {
+                JarvisSessionManager.getInstance(applicationContext).stopVoiceSession()
+                return START_STICKY
             }
             ACTION_PAUSE_MIC -> {
                 isMicPaused = true
@@ -65,7 +72,7 @@ class WakeWordService : Service() {
             }
         }
 
-        val notification = buildNotification("Hört auf „Hey Jarvis“ (Werkstatt-Modus)")
+        val notification = buildNotification(this, "Hört auf „Hey Jarvis“ (Werkstatt-Modus)", liveActive = false)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
             startForeground(
                 NOTIFICATION_ID,
@@ -78,6 +85,7 @@ class WakeWordService : Service() {
 
         isRunning = true
         isMicPaused = false
+        JarvisSessionManager.getInstance(applicationContext).syncWakeWordState()
         startWakeWordLoop()
         return START_STICKY
     }
@@ -89,7 +97,7 @@ class WakeWordService : Service() {
         listenJob = serviceScope.launch {
             if (!OpenWakeWordEngine.modelsPresent(applicationContext)) {
                 Log.w(TAG, "openWakeWord ONNX assets not bundled yet; service idling")
-                updateNotification("Wake-Word-Modelle fehlen in assets/")
+                updateStatusNotification(applicationContext, "Wake-Word-Modelle fehlen in assets/", liveActive = false)
                 return@launch
             }
 
@@ -97,7 +105,7 @@ class WakeWordService : Service() {
                 engine = OpenWakeWordEngine(applicationContext)
             } catch (e: Exception) {
                 Log.e(TAG, "Failed to initialize OpenWakeWordEngine", e)
-                updateNotification("Wake-Word-Initialisierung fehlgeschlagen")
+                updateStatusNotification(applicationContext, "Wake-Word-Initialisierung fehlgeschlagen", liveActive = false)
                 return@launch
             }
 
@@ -132,6 +140,7 @@ class WakeWordService : Service() {
                 engine?.reset()
                 recorder.startRecording()
                 Log.i(TAG, "WakeWord microphone active")
+                var detected = false
 
                 try {
                     while (isActive && !isMicPaused) {
@@ -143,7 +152,7 @@ class WakeWordService : Service() {
                                 lastTriggerMs = now
                                 Log.i(TAG, "HEY JARVIS detected! score=$score")
                                 isMicPaused = true
-                                onWakeWordDetected()
+                                detected = true
                                 break
                             }
                         }
@@ -151,84 +160,32 @@ class WakeWordService : Service() {
                 } catch (e: Exception) {
                     Log.w(TAG, "WakeWord loop error", e)
                 } finally {
+                    // Release wake-word AudioRecord cleanly BEFORE live session opens mic!
                     runCatching {
                         recorder.stop()
                         recorder.release()
                     }
                 }
+
+                if (detected && isActive) {
+                    onWakeWordDetected()
+                }
             }
         }
     }
 
-    private fun onWakeWordDetected() {
+    private suspend fun onWakeWordDetected() {
         // Brief Stark-style confirmation chime
         runCatching {
-            val tone = ToneGenerator(AudioManager.STREAM_NOTIFICATION, 85)
+            val tone = ToneGenerator(AudioManager.STREAM_MUSIC, 85)
             tone.startTone(ToneGenerator.TONE_PROP_ACK, 160)
-            serviceScope.launch {
-                delay(250)
-                tone.release()
-            }
+            delay(200)
+            tone.release()
         }
 
-        // Briefly wake screen if locked
-        runCatching {
-            val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
-            @Suppress("DEPRECATION")
-            val wl = pm.newWakeLock(
-                PowerManager.SCREEN_BRIGHT_WAKE_LOCK or PowerManager.ACQUIRE_CAUSES_WAKEUP,
-                "jarvis:wakeword"
-            )
-            wl.acquire(4_000L)
-        }
-
-        val launch = Intent(this, MainActivity::class.java).apply {
-            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
-            putExtra(MainActivity.EXTRA_AUTO_START_LIVE, true)
-        }
-        startActivity(launch)
-    }
-
-    private fun createNotificationChannel() {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            val ch = NotificationChannel(
-                CHANNEL_ID,
-                "J.A.R.V.I.S. Wake Word",
-                NotificationManager.IMPORTANCE_LOW
-            ).apply {
-                description = "Hält die lokale „Hey Jarvis“-Sprachaktivierung im Hintergrund aktiv."
-            }
-            val nm = getSystemService(NotificationManager::class.java)
-            nm.createNotificationChannel(ch)
-        }
-    }
-
-    private fun buildNotification(text: String): Notification {
-        val openIntent = PendingIntent.getActivity(
-            this,
-            0,
-            Intent(this, MainActivity::class.java),
-            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
-        )
-        val stopIntent = PendingIntent.getService(
-            this,
-            1,
-            Intent(this, WakeWordService::class.java).setAction(ACTION_STOP),
-            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
-        )
-        return NotificationCompat.Builder(this, CHANNEL_ID)
-            .setSmallIcon(R.drawable.ic_jarvis_launcher)
-            .setContentTitle("J.A.R.V.I.S. aktiv")
-            .setContentText(text)
-            .setOngoing(true)
-            .setContentIntent(openIntent)
-            .addAction(0, "Beenden", stopIntent)
-            .build()
-    }
-
-    private fun updateNotification(text: String) {
-        val nm = getSystemService(NotificationManager::class.java)
-        nm.notify(NOTIFICATION_ID, buildNotification(text))
+        // Start live Gemini Voice session DIRECTLY in the background service!
+        // Works even when screen is locked or another app is open (no blocked startActivity).
+        JarvisSessionManager.getInstance(applicationContext).triggerAutoStartFromWakeWord()
     }
 
     override fun onDestroy() {
@@ -246,11 +203,14 @@ class WakeWordService : Service() {
     companion object {
         private const val TAG = "WakeWordService"
         private const val CHANNEL_ID = "jarvis_wake_word_channel"
+        private const val ALERT_CHANNEL_ID = "jarvis_alerts_channel"
         private const val NOTIFICATION_ID = 4201
+        private const val ALERT_NOTIFICATION_ID = 4202
         private const val COOLDOWN_MS = 2_800L
 
         const val ACTION_START = "com.jarvis.voice.WAKE_START"
         const val ACTION_STOP = "com.jarvis.voice.WAKE_STOP"
+        const val ACTION_STOP_LIVE = "com.jarvis.voice.LIVE_STOP"
         const val ACTION_PAUSE_MIC = "com.jarvis.voice.WAKE_PAUSE"
         const val ACTION_RESUME_MIC = "com.jarvis.voice.WAKE_RESUME"
 
@@ -261,6 +221,91 @@ class WakeWordService : Service() {
         @Volatile
         var isMicPaused: Boolean = false
             private set
+
+        private fun createNotificationChannels(context: Context) {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                val nm = context.getSystemService(NotificationManager::class.java)
+                val ch = NotificationChannel(
+                    CHANNEL_ID,
+                    "J.A.R.V.I.S. Wake Word & Sprache",
+                    NotificationManager.IMPORTANCE_LOW
+                ).apply {
+                    description = "Hält „Hey Jarvis“ und laufende Sprachgespräche im Hintergrund aktiv."
+                }
+                val alertCh = NotificationChannel(
+                    ALERT_CHANNEL_ID,
+                    "J.A.R.V.I.S. Hinweise & Dateien",
+                    NotificationManager.IMPORTANCE_HIGH
+                ).apply {
+                    description = "Benachrichtigungen für fertige PDFs und Sicherheits-Freigaben."
+                }
+                nm.createNotificationChannel(ch)
+                nm.createNotificationChannel(alertCh)
+            }
+        }
+
+        private fun buildNotification(context: Context, text: String, liveActive: Boolean): Notification {
+            val openIntent = PendingIntent.getActivity(
+                context,
+                0,
+                Intent(context, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP),
+                PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+            )
+            val stopServiceIntent = PendingIntent.getService(
+                context,
+                1,
+                Intent(context, WakeWordService::class.java).setAction(ACTION_STOP),
+                PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+            )
+            val builder = NotificationCompat.Builder(context, CHANNEL_ID)
+                .setSmallIcon(R.drawable.ic_jarvis_launcher)
+                .setContentTitle(if (liveActive) "J.A.R.V.I.S. im Gespräch" else "J.A.R.V.I.S. bereit")
+                .setContentText(text)
+                .setOngoing(true)
+                .setContentIntent(openIntent)
+
+            if (liveActive) {
+                val standbyIntent = PendingIntent.getService(
+                    context,
+                    2,
+                    Intent(context, WakeWordService::class.java).setAction(ACTION_STOP_LIVE),
+                    PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+                )
+                builder.addAction(0, "Standby", standbyIntent)
+            }
+            builder.addAction(0, "Beenden", stopServiceIntent)
+            return builder.build()
+        }
+
+        fun updateStatusNotification(context: Context, text: String, liveActive: Boolean) {
+            if (!isRunning) return
+            runCatching {
+                createNotificationChannels(context)
+                val nm = context.getSystemService(NotificationManager::class.java)
+                nm.notify(NOTIFICATION_ID, buildNotification(context, text, liveActive))
+            }
+        }
+
+        fun postAlertNotification(context: Context, title: String, body: String) {
+            runCatching {
+                createNotificationChannels(context)
+                val openIntent = PendingIntent.getActivity(
+                    context,
+                    10,
+                    Intent(context, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP),
+                    PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+                )
+                val n = NotificationCompat.Builder(context, ALERT_CHANNEL_ID)
+                    .setSmallIcon(R.drawable.ic_jarvis_launcher)
+                    .setContentTitle(title)
+                    .setContentText(body)
+                    .setAutoCancel(true)
+                    .setContentIntent(openIntent)
+                    .build()
+                val nm = context.getSystemService(NotificationManager::class.java)
+                nm.notify(ALERT_NOTIFICATION_ID, n)
+            }
+        }
 
         fun start(context: Context) {
             val intent = Intent(context, WakeWordService::class.java).setAction(ACTION_START)
