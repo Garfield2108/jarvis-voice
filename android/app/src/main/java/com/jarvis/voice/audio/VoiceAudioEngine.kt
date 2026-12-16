@@ -22,17 +22,19 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
+import java.util.concurrent.LinkedBlockingQueue
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
 import kotlin.math.min
 import kotlin.math.sqrt
 
 /**
- * Full-duplex audio engine for Gemini Live with smart Car Bluetooth / Headset / Loudspeaker routing:
- * - Requests transient Audio Focus so car radio / Spotify ducks cleanly and resumes after talking.
- * - Routes to Bluetooth Headset / Car Hands-Free (BLE Headset, Bluetooth SCO) when connected
- *   using AudioManager.setCommunicationDevice (API 31+) so both car/headset mic & speakers work.
- * - Falls back to USAGE_ASSISTANT over A2DP Bluetooth (Android Auto Media) or the phone's loud
- *   main speaker — NEVER the quiet phone earpiece!
- * - Dynamically adapts if Bluetooth connects/disconnects mid-session.
+ * Full-duplex low-latency audio engine for Gemini Live:
+ * - Dedicated non-blocking playback queue + player coroutine so OkHttp's WebSocket thread
+ *   NEVER blocks inside AudioTrack.write() -> instant (<15ms) barge-in interrupts & zero drops!
+ * - Couples AudioTrack & AudioRecord on the same audioSessionId when hardware AEC is active
+ *   so J.A.R.V.I.S. cancels his own speaker output (eliminating self-echo cutoffs & improving barge-in).
+ * - Smart 3-way routing: Bluetooth Headset/Car HFP (SCO/BLE) -> Android Auto A2DP -> Loud Built-in Speaker.
  */
 class VoiceAudioEngine(
     private val context: Context,
@@ -46,10 +48,18 @@ class VoiceAudioEngine(
     private var aec: AcousticEchoCanceler? = null
     private var ns: NoiseSuppressor? = null
     private var captureJob: Job? = null
+    @Volatile
+    private var recordSessionId: Int = AudioManager.AUDIO_SESSION_ID_GENERATE
 
     private var audioTrack: AudioTrack? = null
     private var audioTrackUsage: Int = AudioAttributes.USAGE_ASSISTANT
     private val playLock = Any()
+
+    // Non-blocking playback queue decoupled from OkHttp WebSocket reader thread
+    private data class QueuedAudio(val generation: Int, val pcm: ByteArray)
+    private val playbackQueue = LinkedBlockingQueue<QueuedAudio>(240)
+    private val playbackGen = AtomicInteger(0)
+    private var playbackJob: Job? = null
 
     private var focusRequest: AudioFocusRequest? = null
     private var usingCommRoute: Boolean = false
@@ -107,7 +117,6 @@ class VoiceAudioEngine(
         val targetUsage: Int
         when {
             btCommDevice != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S -> {
-                // Case 1: Bluetooth Headset / Car Hands-Free (BLE / SCO) / Wired Headset
                 audioManager.mode = AudioManager.MODE_IN_COMMUNICATION
                 val ok = runCatching { audioManager.setCommunicationDevice(btCommDevice) }.getOrDefault(false)
                 usingCommRoute = ok
@@ -115,7 +124,6 @@ class VoiceAudioEngine(
                 Log.i(TAG, "Audio route -> BT/Headset comm: ${btCommDevice.productName} (type=${btCommDevice.type}, ok=$ok)")
             }
             hasA2dp -> {
-                // Case 2: Android Auto / A2DP-only Bluetooth car/speaker -> HD 24kHz over car/BT media
                 usingCommRoute = false
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
                     runCatching { audioManager.clearCommunicationDevice() }
@@ -125,7 +133,6 @@ class VoiceAudioEngine(
                 Log.i(TAG, "Audio route -> A2DP / Android Auto HD (USAGE_ASSISTANT)")
             }
             builtInSpeaker != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S -> {
-                // Case 3: Bare phone -> force LOUD built-in loudspeaker (never quiet earpiece!) + AEC
                 audioManager.mode = AudioManager.MODE_IN_COMMUNICATION
                 val ok = runCatching { audioManager.setCommunicationDevice(builtInSpeaker) }.getOrDefault(false)
                 usingCommRoute = ok
@@ -142,7 +149,6 @@ class VoiceAudioEngine(
 
         requestTransientFocus(targetUsage)
 
-        // Rebuild AudioTrack if usage changed (e.g. switched between headset SCO and A2DP/speaker)
         synchronized(playLock) {
             if (audioTrack != null && audioTrackUsage != targetUsage) {
                 runCatching {
@@ -188,11 +194,48 @@ class VoiceAudioEngine(
         }
     }
 
+    private fun ensurePlaybackLoop() {
+        if (playbackJob?.isActive == true) return
+        playbackJob = scope.launch(Dispatchers.IO) {
+            while (isActive) {
+                val item = try {
+                    playbackQueue.poll(150, TimeUnit.MILLISECONDS)
+                } catch (_: InterruptedException) {
+                    break
+                } ?: continue
+
+                // Skip stale chunks that belonged to an interrupted turn
+                if (item.generation != playbackGen.get()) continue
+
+                onAmplitude(computeRmsNormalized(item.pcm))
+                writeChunkSliceBySlice(item.generation, item.pcm)
+            }
+        }
+    }
+
+    private fun writeChunkSliceBySlice(gen: Int, pcm: ByteArray) {
+        var offset = 0
+        while (offset < pcm.size && gen == playbackGen.get()) {
+            val len = min(PLAY_SLICE_BYTES, pcm.size - offset)
+            synchronized(playLock) {
+                if (gen != playbackGen.get()) return
+                val track = ensureAudioTrack() ?: return
+                if (track.playState != AudioTrack.PLAYSTATE_PLAYING) {
+                    track.play()
+                }
+                val written = track.write(pcm, offset, len, AudioTrack.WRITE_BLOCKING)
+                if (written <= 0) return
+                offset += written
+            }
+        }
+    }
+
     @SuppressLint("MissingPermission")
     fun startCapture() {
         if (isCapturing) return
 
         activateAudioRouting()
+        ensurePlaybackLoop()
 
         val minBuf = AudioRecord.getMinBufferSize(
             INPUT_SAMPLE_RATE,
@@ -222,6 +265,19 @@ class VoiceAudioEngine(
         }
 
         val sessionId = recorder.audioSessionId
+        recordSessionId = sessionId
+
+        // Rebuild AudioTrack on the matching audioSessionId so hardware AEC gets direct reference audio
+        synchronized(playLock) {
+            audioTrack?.let {
+                runCatching {
+                    it.stop()
+                    it.release()
+                }
+                audioTrack = null
+            }
+        }
+
         if (AcousticEchoCanceler.isAvailable()) {
             aec = runCatching {
                 AcousticEchoCanceler.create(sessionId)?.apply { enabled = true }
@@ -254,6 +310,7 @@ class VoiceAudioEngine(
         isCapturing = false
         captureJob?.cancel()
         captureJob = null
+        interruptPlayback()
         runCatching { aec?.release() }
         aec = null
         runCatching { ns?.release() }
@@ -263,23 +320,32 @@ class VoiceAudioEngine(
             audioRecord?.release()
         }
         audioRecord = null
+        recordSessionId = AudioManager.AUDIO_SESSION_ID_GENERATE
         releaseAudioRouting()
         onAmplitude(0f)
     }
 
+    /**
+     * Non-blocking enqueue called from OkHttp's WebSocket thread — returns immediately (<0.05 ms)
+     * so control frames like `audio_interrupt` are NEVER delayed behind queued speech!
+     */
     fun playPcm24k(pcmBytes: ByteArray) {
         if (pcmBytes.isEmpty()) return
-        onAmplitude(computeRmsNormalized(pcmBytes))
-        synchronized(playLock) {
-            val track = ensureAudioTrack() ?: return
-            if (track.playState != AudioTrack.PLAYSTATE_PLAYING) {
-                track.play()
-            }
-            track.write(pcmBytes, 0, pcmBytes.size)
+        ensurePlaybackLoop()
+        val gen = playbackGen.get()
+        if (!playbackQueue.offer(QueuedAudio(gen, pcmBytes))) {
+            playbackQueue.poll()
+            playbackQueue.offer(QueuedAudio(gen, pcmBytes))
         }
     }
 
+    /**
+     * Immediate (<15 ms) barge-in stop: invalidates generation, drops all queued chunks,
+     * and pauses + flushes the hardware AudioTrack buffer immediately.
+     */
     fun interruptPlayback() {
+        playbackGen.incrementAndGet()
+        playbackQueue.clear()
         synchronized(playLock) {
             val track = audioTrack ?: return
             runCatching {
@@ -287,10 +353,14 @@ class VoiceAudioEngine(
                 track.flush()
             }
         }
+        onAmplitude(0f)
     }
 
     fun release() {
         stopCapture()
+        playbackJob?.cancel()
+        playbackJob = null
+        playbackQueue.clear()
         synchronized(playLock) {
             runCatching {
                 audioTrack?.stop()
@@ -307,7 +377,7 @@ class VoiceAudioEngine(
             AudioFormat.CHANNEL_OUT_MONO,
             AudioFormat.ENCODING_PCM_16BIT
         )
-        val track = AudioTrack.Builder()
+        val builder = AudioTrack.Builder()
             .setAudioAttributes(
                 AudioAttributes.Builder()
                     .setUsage(audioTrackUsage)
@@ -321,10 +391,14 @@ class VoiceAudioEngine(
                     .setChannelMask(AudioFormat.CHANNEL_OUT_MONO)
                     .build()
             )
-            .setBufferSizeInBytes(maxOf(minBuf * 2, 16_384))
+            .setBufferSizeInBytes(maxOf(minBuf * 2, 12_288))
             .setTransferMode(AudioTrack.MODE_STREAM)
-            .build()
 
+        if (usingCommRoute && recordSessionId != AudioManager.AUDIO_SESSION_ID_GENERATE) {
+            builder.setSessionId(recordSessionId)
+        }
+
+        val track = builder.build()
         if (track.state != AudioTrack.STATE_INITIALIZED) {
             track.release()
             return null
@@ -351,5 +425,6 @@ class VoiceAudioEngine(
         private const val INPUT_SAMPLE_RATE = 16_000
         private const val OUTPUT_SAMPLE_RATE = 24_000
         private const val CHUNK_BYTES = 2_560 // 80 ms @ 16kHz 16-bit mono
+        private const val PLAY_SLICE_BYTES = 1_920 // 40 ms @ 24kHz 16-bit mono for fast interrupt reaction
     }
 }

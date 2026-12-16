@@ -4,10 +4,13 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import math
+import struct
 import time
 from typing import Awaitable, Callable, Optional
 
 from google import genai
+from google.genai import errors as genai_errors
 from google.genai import types
 
 from .agy_bridge import AgyBridge
@@ -405,7 +408,18 @@ class GeminiLiveSession:
     async def push_pcm_audio(self, pcm_bytes: bytes) -> None:
         if not self.is_running:
             return
-        self._last_activity = time.monotonic()
+        # Only reset idle timer when real speech energy is present (not continuous silence!)
+        if len(pcm_bytes) >= 64:
+            step = 8
+            n = len(pcm_bytes) // 2
+            sq_sum = 0.0
+            cnt = 0
+            for idx in range(0, n, step):
+                sample = struct.unpack_from("<h", pcm_bytes, idx * 2)[0]
+                sq_sum += sample * sample
+                cnt += 1
+            if cnt > 0 and math.sqrt(sq_sum / cnt) >= 420.0:
+                self._last_activity = time.monotonic()
         if self._audio_queue.full():
             try:
                 self._audio_queue.get_nowait()
@@ -433,6 +447,16 @@ class GeminiLiveSession:
             tools=_build_live_tools(),
             input_audio_transcription=types.AudioTranscriptionConfig(),
             output_audio_transcription=types.AudioTranscriptionConfig(),
+            realtime_input_config=types.RealtimeInputConfig(
+                automatic_activity_detection=types.AutomaticActivityDetection(
+                    disabled=False,
+                    start_of_speech_sensitivity=types.StartSensitivity.START_SENSITIVITY_HIGH,
+                    end_of_speech_sensitivity=types.EndSensitivity.END_SENSITIVITY_LOW,
+                    prefix_padding_ms=200,
+                    silence_duration_ms=700,
+                ),
+                activity_handling=types.ActivityHandling.START_OF_ACTIVITY_INTERRUPTS,
+            ),
             context_window_compression=types.ContextWindowCompressionConfig(
                 sliding_window=types.SlidingWindow()
             ),
@@ -521,7 +545,11 @@ class GeminiLiveSession:
         for task in done:
             exc = task.exception()
             if exc and not isinstance(exc, asyncio.CancelledError):
-                raise exc
+                # Treat normal WebSocket close (1000) cleanly without alarming tracebacks
+                if isinstance(exc, genai_errors.APIError) and getattr(exc, "code", None) == 1000:
+                    logger.info("Gemini Live upstream closed cleanly (1000)")
+                else:
+                    raise exc
 
         await self.send_json(
             StatusEvent(

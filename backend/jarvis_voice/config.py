@@ -45,7 +45,7 @@ class Settings(BaseSettings):
     monthly_budget_usd: float = Field(default=8.50, alias="JARVIS_MONTHLY_BUDGET_USD")
     warn_threshold_pct: int = Field(default=75, alias="JARVIS_WARN_THRESHOLD_PCT")
     free_tier_mode: bool = Field(default=True, alias="JARVIS_FREE_TIER_MODE")
-    live_idle_timeout_sec: int = Field(default=240, alias="JARVIS_LIVE_IDLE_TIMEOUT_SEC")
+    live_idle_timeout_sec: int = Field(default=90, alias="JARVIS_LIVE_IDLE_TIMEOUT_SEC")
 
     agy_bin: str = Field(default="/home/andy/.local/bin/agy", alias="JARVIS_AGY_BIN")
     agy_cwd: str = Field(default="/home/andy", alias="JARVIS_AGY_CWD")
