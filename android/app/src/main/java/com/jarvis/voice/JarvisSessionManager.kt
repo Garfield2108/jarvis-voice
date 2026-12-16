@@ -94,6 +94,7 @@ class JarvisSessionManager private constructor(private val appContext: Context) 
     private val wsClient = JarvisWebSocketClient(this)
 
     private val audioEngine = VoiceAudioEngine(
+        context = appContext,
         scope = scope,
         onMicPcmChunk = { chunk -> wsClient.sendAudioChunk(chunk) },
         onAmplitude = { amp -> _ui.update { it.copy(amplitude = amp) } }
