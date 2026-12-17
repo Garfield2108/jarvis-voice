@@ -14,9 +14,9 @@ import android.media.AudioManager
 import android.media.AudioRecord
 import android.media.MediaRecorder
 import android.media.ToneGenerator
-import android.media.audiofx.NoiseSuppressor
 import android.os.Build
 import android.os.IBinder
+import android.os.PowerManager
 import android.util.Log
 import kotlin.math.sqrt
 import androidx.core.app.NotificationCompat
@@ -120,11 +120,24 @@ class WakeWordService : Service() {
             var lastTriggerMs = 0L
             val chunk = ShortArray(OpenWakeWordEngine.CHUNK_SAMPLES)
 
+            var pausedSinceMs = 0L
+
             while (isActive) {
                 if (isMicPaused) {
-                    delay(150)
-                    continue
+                    val now = System.currentTimeMillis()
+                    if (pausedSinceMs == 0L) pausedSinceMs = now
+                    val liveActive = JarvisSessionManager.getInstance(applicationContext).ui.value.liveSessionActive
+                    if (!liveActive && (now - pausedSinceMs) > 15_000L) {
+                        // Failsafe: never stay stuck paused if live session failed to start
+                        Log.w(TAG, "WakeWord mic paused >15s without live session -> auto-resuming")
+                        isMicPaused = false
+                        pausedSinceMs = 0L
+                    } else {
+                        delay(150)
+                        continue
+                    }
                 }
+                pausedSinceMs = 0L
 
                 val recorder = AudioRecord(
                     MediaRecorder.AudioSource.VOICE_RECOGNITION,
@@ -139,19 +152,13 @@ class WakeWordService : Service() {
                     continue
                 }
 
+                // Do NOT attach NoiseSuppressor before openWakeWord: VOICE_RECOGNITION already
+                // delivers clean speech matching melspectrogram.onnx training distribution.
                 engine?.reset()
-                val wakeNs = if (NoiseSuppressor.isAvailable()) {
-                    runCatching {
-                        NoiseSuppressor.create(recorder.audioSessionId)?.apply { enabled = true }
-                    }.getOrNull()
-                } else {
-                    null
-                }
                 recorder.startRecording()
-                Log.i(TAG, "WakeWord microphone active (threshold=${prefs.wakeWordThreshold}, ns=${wakeNs != null})")
+                Log.i(TAG, "WakeWord microphone active (threshold=${prefs.wakeWordThreshold})")
                 var detected = false
                 var chunksProcessed = 0
-                // Sliding window of last 4 frame scores for multi-frame confirmation (prevents single-pop false triggers!)
                 val recentScores = FloatArray(CONFIRM_WINDOW_FRAMES)
                 var scoreIdx = 0
 
@@ -163,30 +170,32 @@ class WakeWordService : Service() {
                             val rms = computeRmsInt16(chunk)
                             val score = engine?.processChunk(chunk) ?: 0f
 
-                            // Discard initial warmup chunks so mic-open transients never false-trigger
                             if (chunksProcessed <= WARMUP_CHUNKS) {
                                 continue
                             }
 
-                            // Gate out very quiet static / pocket rustling before scoring hits
                             val effectiveScore = if (rms >= MIN_SPEECH_RMS) score else 0f
+                            if (chunksProcessed % 3 == 0 || effectiveScore >= 0.20f) {
+                                JarvisSessionManager.getInstance(applicationContext)
+                                    .reportWakeMetrics(effectiveScore, rms)
+                            }
+
                             recentScores[scoreIdx] = effectiveScore
                             scoreIdx = (scoreIdx + 1) % CONFIRM_WINDOW_FRAMES
 
                             val threshold = prefs.wakeWordThreshold
                             var hitsAbove = 0
-                            var peakScore = 0f
                             for (s in recentScores) {
                                 if (s >= threshold) hitsAbove++
-                                if (s > peakScore) peakScore = s
                             }
 
                             val now = System.currentTimeMillis()
-                            val confirmed = hitsAbove >= REQUIRED_HITS_IN_WINDOW &&
-                                peakScore >= (threshold + 0.05f).coerceAtMost(0.95f)
-                            if (confirmed && (now - lastTriggerMs) > COOLDOWN_MS) {
+                            // Trigger on either 2 of 3 frames >= threshold OR a single crisp strong peak
+                            val strongSingle = effectiveScore >= (threshold + 0.22f).coerceAtMost(0.90f)
+                            val multiFrame = hitsAbove >= REQUIRED_HITS_IN_WINDOW
+                            if ((multiFrame || strongSingle) && (now - lastTriggerMs) > COOLDOWN_MS) {
                                 lastTriggerMs = now
-                                Log.i(TAG, "HEY JARVIS confirmed! hits=$hitsAbove/$CONFIRM_WINDOW_FRAMES peak=$peakScore rms=$rms")
+                                Log.i(TAG, "HEY JARVIS triggered! score=$effectiveScore hits=$hitsAbove rms=$rms")
                                 isMicPaused = true
                                 detected = true
                                 break
@@ -196,8 +205,7 @@ class WakeWordService : Service() {
                 } catch (e: Exception) {
                     Log.w(TAG, "WakeWord loop error", e)
                 } finally {
-                    // Release wake-word NoiseSuppressor & AudioRecord cleanly BEFORE live session opens mic!
-                    runCatching { wakeNs?.release() }
+                    // Release wake-word AudioRecord cleanly BEFORE live session opens mic!
                     runCatching {
                         recorder.stop()
                         recorder.release()
@@ -212,16 +220,22 @@ class WakeWordService : Service() {
     }
 
     private suspend fun onWakeWordDetected() {
+        // Keep CPU awake during WebSocket reconnect & audio startup when screen is off
+        runCatching {
+            val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
+            val wl = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "jarvis:wake_handoff")
+            wl.acquire(10_000L)
+        }
+
         // Brief Stark-style confirmation chime
         runCatching {
             val tone = ToneGenerator(AudioManager.STREAM_MUSIC, 85)
             tone.startTone(ToneGenerator.TONE_PROP_ACK, 160)
-            delay(200)
+            delay(180)
             tone.release()
         }
 
         // Start live Gemini Voice session DIRECTLY in the background service!
-        // Works even when screen is locked or another app is open (no blocked startActivity).
         JarvisSessionManager.getInstance(applicationContext).triggerAutoStartFromWakeWord()
     }
 
@@ -252,11 +266,11 @@ class WakeWordService : Service() {
         private const val ALERT_CHANNEL_ID = "jarvis_alerts_channel"
         private const val NOTIFICATION_ID = 4201
         private const val ALERT_NOTIFICATION_ID = 4202
-        private const val COOLDOWN_MS = 3_500L
-        private const val WARMUP_CHUNKS = 20 // ~1.6 s warmup discard on mic open/resume
-        private const val CONFIRM_WINDOW_FRAMES = 4 // 320 ms sliding window
-        private const val REQUIRED_HITS_IN_WINDOW = 3 // must hit >= 3 of 4 frames (eliminates pops/clicks)
-        private const val MIN_SPEECH_RMS = 380f // filters silent hiss / soft pocket rustling
+        private const val COOLDOWN_MS = 3_000L
+        private const val WARMUP_CHUNKS = 8 // ~0.64 s warmup discard on mic open/resume
+        private const val CONFIRM_WINDOW_FRAMES = 3 // 240 ms sliding window
+        private const val REQUIRED_HITS_IN_WINDOW = 2 // 2 of 3 frames >= threshold (blocks pops, keeps German Hey Jarvis responsive)
+        private const val MIN_SPEECH_RMS = 90f // blocks pure zero/dead silence without suppressing distant speech
 
         const val ACTION_START = "com.jarvis.voice.WAKE_START"
         const val ACTION_STOP = "com.jarvis.voice.WAKE_STOP"

@@ -57,7 +57,10 @@ data class JarvisUiState(
     val liveSessionActive: Boolean = false,
     val wakeWordEnabled: Boolean = false,
     val wakeModelsPresent: Boolean = false,
-    val wakeThreshold: Float = 0.45f,
+    val wakeThreshold: Float = JarvisPrefs.DEFAULT_WAKE_THRESHOLD,
+    val wakeLastScore: Float = 0f,
+    val wakePeakScore: Float = 0f,
+    val wakeRms: Int = 0,
     val preferFallback: Boolean = false,
     val serverUrl: String = JarvisPrefs.DEFAULT_SERVER_URL,
     val externalUrl: String = JarvisPrefs.DEFAULT_EXTERNAL_URL,
@@ -146,6 +149,24 @@ class JarvisSessionManager private constructor(private val appContext: Context) 
 
     fun syncWakeWordState() {
         _ui.update { it.copy(wakeWordEnabled = prefs.wakeWordEnabled && WakeWordService.isRunning) }
+    }
+
+    fun ensureWakeWordServiceIfEnabled() {
+        if (prefs.wakeWordEnabled && !WakeWordService.isRunning) {
+            WakeWordService.start(appContext)
+        }
+        syncWakeWordState()
+    }
+
+    fun reportWakeMetrics(score: Float, rms: Float) {
+        _ui.update { st ->
+            val newPeak = if (score > st.wakePeakScore) score else (st.wakePeakScore * 0.992f)
+            st.copy(
+                wakeLastScore = score,
+                wakePeakScore = newPeak,
+                wakeRms = rms.toInt()
+            )
+        }
     }
 
     fun connect() {

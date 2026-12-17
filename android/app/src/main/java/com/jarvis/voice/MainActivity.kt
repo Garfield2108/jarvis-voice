@@ -129,6 +129,8 @@ private fun JarvisHudScreen(vm: JarvisViewModel) {
         }
         if (missing) {
             permLauncher.launch(permissionsToRequest)
+        } else {
+            vm.ensureWakeWordServiceIfEnabled()
         }
     }
 
@@ -344,10 +346,12 @@ private fun VoiceControlColumn(
                             fontWeight = FontWeight.SemiBold
                         )
                         Text(
-                            text = if (state.wakeModelsPresent) {
-                                "Lokal aktiv – auch bei Display aus"
-                            } else {
+                            text = if (!state.wakeModelsPresent) {
                                 "ONNX-Modelle werden im CI-Build eingebettet"
+                            } else if (state.wakeWordEnabled) {
+                                "Aktiv · Score ${"%.2f".format(state.wakeLastScore)} · Peak ${"%.2f".format(state.wakePeakScore)} / ${"%.2f".format(state.wakeThreshold)} · RMS ${state.wakeRms}"
+                            } else {
+                                "Lokal aktiv – auch bei Display aus"
                             },
                             color = Color(0xFF64748B),
                             fontSize = 10.sp

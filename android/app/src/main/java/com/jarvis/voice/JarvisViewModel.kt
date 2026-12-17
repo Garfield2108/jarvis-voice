@@ -24,6 +24,7 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
     ) = session.saveSettings(serverUrl, externalUrl, bridgeToken, wakeThreshold, preferFallback)
 
     fun setWakeWordEnabled(enabled: Boolean) = session.setWakeWordEnabled(enabled)
+    fun ensureWakeWordServiceIfEnabled() = session.ensureWakeWordServiceIfEnabled()
     fun onOrbTapped() = session.onOrbTapped()
     fun triggerAutoStartFromWakeWord() = session.triggerAutoStartFromWakeWord()
     fun startVoiceSession() = session.startVoiceSession()

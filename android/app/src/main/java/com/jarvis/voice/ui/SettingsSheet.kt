@@ -98,7 +98,7 @@ fun SettingsSheet(
                 Slider(
                     value = threshold,
                     onValueChange = { threshold = it },
-                    valueRange = 0.40f..0.90f,
+                    valueRange = 0.25f..0.85f,
                     colors = SliderDefaults.colors(
                         thumbColor = Color(0xFF22D3EE),
                         activeTrackColor = Color(0xFF22D3EE)
