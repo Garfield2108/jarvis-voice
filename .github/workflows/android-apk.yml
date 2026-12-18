@@ -27,7 +27,7 @@ jobs:
           uv run pytest -v
 
   build-android:
-    name: Build Android APK & Play Store AAB (API 36 + Hey Jarvis)
+    name: Build Phone & Wear OS APKs + Play Store AABs (API 36)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -69,7 +69,7 @@ jobs:
         with:
           gradle-version: 8.13
 
-      - name: Build Debug APK & Release AAB
+      - name: Build Phone & Wear OS Debug APKs + Signed Release AABs
         working-directory: android
         env:
           ANDROID_KEYSTORE_PATH: ${{ steps.keystore.outputs.keystore_path }}
@@ -77,16 +77,19 @@ jobs:
           ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
           ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: |
-          gradle assembleDebug bundleRelease --no-daemon --stacktrace
+          gradle :app:assembleDebug :app:bundleRelease :wear:assembleDebug :wear:bundleRelease --no-daemon --stacktrace
 
       - name: Prepare Artifacts
         run: |
           mkdir -p dist
           cp android/app/build/outputs/apk/debug/app-debug.apk dist/JarvisVoice-debug.apk
+          cp android/wear/build/outputs/apk/debug/wear-debug.apk dist/JarvisVoice-wear-debug.apk
           if [ "${{ steps.keystore.outputs.signed }}" = "true" ]; then
             cp android/app/build/outputs/bundle/release/app-release.aab dist/JarvisVoice-playstore-signed.aab
+            cp android/wear/build/outputs/bundle/release/wear-release.aab dist/JarvisVoice-wear-playstore-signed.aab
           else
             cp android/app/build/outputs/bundle/release/app-release.aab dist/JarvisVoice-release-unsigned.aab
+            cp android/wear/build/outputs/bundle/release/wear-release.aab dist/JarvisVoice-wear-release-unsigned.aab
           fi
           ls -lh dist/
 
@@ -108,6 +111,6 @@ jobs:
           fi
           gh release create latest-apk dist/* \
             --target "${{ github.sha }}" \
-            --title "J.A.R.V.I.S. Voice Build #${{ github.run_number }} (API 36)" \
-            --notes "Enthält Debug-APK + Play-Store AAB (Android 16 / API 36, openWakeWord hey_jarvis, Dual-URL). Release-Status: ${SIGNED_NOTE}." \
+            --title "J.A.R.V.I.S. Voice Build #${{ github.run_number }} (Phone + Wear OS · API 36)" \
+            --notes "Enthält Phone-AAB (Pixel Fold) + Wear-OS-AAB (Pixel Watch 5, Arc-Reactor-Komplikation & Auto-Token-Sync) + Debug-APKs. Release-Status: ${SIGNED_NOTE}." \
             --prerelease

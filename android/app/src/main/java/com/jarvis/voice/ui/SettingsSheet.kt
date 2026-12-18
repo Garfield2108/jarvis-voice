@@ -38,6 +38,7 @@ fun SettingsSheet(
     state: JarvisUiState,
     onDismiss: () -> Unit,
     onOpenBatterySettings: () -> Unit,
+    onSyncToWatch: () -> Unit,
     onSave: (serverUrl: String, externalUrl: String, token: String, threshold: Float, preferFallback: Boolean) -> Unit
 ) {
     var serverUrl by remember { mutableStateOf(state.serverUrl) }
@@ -45,6 +46,7 @@ fun SettingsSheet(
     var token by remember { mutableStateOf(state.bridgeToken) }
     var threshold by remember { mutableFloatStateOf(state.wakeThreshold) }
     var preferFallback by remember { mutableStateOf(state.preferFallback) }
+    var watchSynced by remember { mutableStateOf(false) }
 
     ModalBottomSheet(
         onDismissRequest = onDismiss,
@@ -136,6 +138,20 @@ fun SettingsSheet(
                     },
                     fontSize = 12.sp,
                     color = if (state.batteryOptimizationIgnored) Color(0xFF10B981) else Color(0xFFF59E0B)
+                )
+            }
+
+            OutlinedButton(
+                onClick = {
+                    onSyncToWatch()
+                    watchSynced = true
+                },
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Text(
+                    text = if (watchSynced) "✅ Konfiguration an Pixel Watch gesendet" else "⌚ An Pixel Watch senden",
+                    fontSize = 12.sp,
+                    color = Color(0xFF22D3EE)
                 )
             }
 

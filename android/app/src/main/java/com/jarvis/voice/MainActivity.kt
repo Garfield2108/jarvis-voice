@@ -63,6 +63,7 @@ import androidx.core.content.ContextCompat
 import com.jarvis.voice.ui.ArcReactorOrb
 import com.jarvis.voice.ui.SettingsSheet
 import com.jarvis.voice.ui.WorkbenchPanel
+import com.jarvis.voice.wear.WearConfigSync
 
 class MainActivity : ComponentActivity() {
 
@@ -233,6 +234,7 @@ private fun JarvisHudScreen(vm: JarvisViewModel) {
             state = state,
             onDismiss = { showSettings = false },
             onOpenBatterySettings = { openBatterySettings(context) },
+            onSyncToWatch = { WearConfigSync.pushCurrentPrefs(context) },
             onSave = { url, ext, tok, thr, fb -> vm.saveSettings(url, ext, tok, thr, fb) }
         )
     }

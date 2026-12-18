@@ -14,6 +14,7 @@ import com.jarvis.voice.data.JarvisPrefs
 import com.jarvis.voice.net.JarvisSocketListener
 import com.jarvis.voice.net.JarvisWebSocketClient
 import com.jarvis.voice.service.WakeWordService
+import com.jarvis.voice.wear.WearConfigSync
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -154,6 +155,7 @@ class JarvisSessionManager private constructor(private val appContext: Context) 
             cm.registerDefaultNetworkCallback(networkCallback)
         }
         if (prefs.bridgeToken.isNotBlank()) {
+            WearConfigSync.pushCurrentPrefs(appContext)
             connect()
         }
     }
@@ -239,6 +241,12 @@ class JarvisSessionManager private constructor(private val appContext: Context) 
                 preferFallback = prefs.preferFallbackMode
             )
         }
+        WearConfigSync.pushConfig(
+            context = appContext,
+            serverUrl = prefs.serverUrl,
+            externalUrl = prefs.externalUrl,
+            bridgeToken = prefs.bridgeToken
+        )
         connect()
     }
 
