@@ -1,10 +1,13 @@
 package com.jarvis.voice
 
 import android.Manifest
+import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.provider.Settings
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
@@ -82,6 +85,12 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    override fun onResume() {
+        super.onResume()
+        vm.refreshBatteryOptimizationState()
+        vm.ensureWakeWordServiceIfEnabled()
+    }
+
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         handleLaunchIntent(intent)
@@ -121,7 +130,9 @@ private fun JarvisHudScreen(vm: JarvisViewModel) {
 
     val permLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestMultiplePermissions()
-    ) { }
+    ) {
+        vm.ensureWakeWordServiceIfEnabled()
+    }
 
     LaunchedEffect(Unit) {
         val missing = permissionsToRequest.any {
@@ -172,6 +183,7 @@ private fun JarvisHudScreen(vm: JarvisViewModel) {
                             onStopClick = { vm.stopVoiceSession() },
                             onResetClick = { vm.resetConversation() },
                             onWakeToggle = { vm.setWakeWordEnabled(it) },
+                            onOpenBatterySettings = { openBatterySettings(context) },
                             modifier = Modifier
                                 .width(320.dp)
                                 .fillMaxHeight()
@@ -197,6 +209,7 @@ private fun JarvisHudScreen(vm: JarvisViewModel) {
                             onStopClick = { vm.stopVoiceSession() },
                             onResetClick = { vm.resetConversation() },
                             onWakeToggle = { vm.setWakeWordEnabled(it) },
+                            onOpenBatterySettings = { openBatterySettings(context) },
                             compact = true,
                             modifier = Modifier.fillMaxWidth()
                         )
@@ -219,9 +232,18 @@ private fun JarvisHudScreen(vm: JarvisViewModel) {
         SettingsSheet(
             state = state,
             onDismiss = { showSettings = false },
+            onOpenBatterySettings = { openBatterySettings(context) },
             onSave = { url, ext, tok, thr, fb -> vm.saveSettings(url, ext, tok, thr, fb) }
         )
     }
+}
+
+private fun openBatterySettings(context: Context) {
+    val intent = Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
+        data = Uri.fromParts("package", context.packageName, null)
+        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+    }
+    runCatching { context.startActivity(intent) }
 }
 
 @Composable
@@ -294,6 +316,7 @@ private fun VoiceControlColumn(
     onStopClick: () -> Unit,
     onResetClick: () -> Unit,
     onWakeToggle: (Boolean) -> Unit,
+    onOpenBatterySettings: () -> Unit,
     compact: Boolean = false,
     modifier: Modifier = Modifier
 ) {
@@ -364,6 +387,21 @@ private fun VoiceControlColumn(
                             checkedThumbColor = Color(0xFF050A14),
                             checkedTrackColor = Color(0xFF22D3EE)
                         )
+                    )
+                }
+            }
+
+            if (state.wakeWordEnabled && !state.batteryOptimizationIgnored) {
+                OutlinedButton(
+                    onClick = onOpenBatterySettings,
+                    modifier = Modifier.fillMaxWidth(),
+                    border = BorderStroke(1.dp, Color(0xFFF59E0B))
+                ) {
+                    Text(
+                        text = "⚠️ Akku-Optimierung ausstellen (App-Akku → Uneingeschränkt)",
+                        fontSize = 11.sp,
+                        color = Color(0xFFF59E0B),
+                        textAlign = TextAlign.Center
                     )
                 }
             }

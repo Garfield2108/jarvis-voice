@@ -45,7 +45,26 @@ class WakeWordService : Service() {
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private var listenJob: Job? = null
     private var engine: OpenWakeWordEngine? = null
+    private var listenWakeLock: PowerManager.WakeLock? = null
     private lateinit var prefs: JarvisPrefs
+
+    private fun acquireListenWakeLock() {
+        runCatching {
+            if (listenWakeLock?.isHeld == true) return
+            val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
+            listenWakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "jarvis:wake_listen").apply {
+                setReferenceCounted(false)
+                acquire()
+            }
+        }
+    }
+
+    private fun releaseListenWakeLock() {
+        runCatching {
+            if (listenWakeLock?.isHeld == true) listenWakeLock?.release()
+        }
+        listenWakeLock = null
+    }
 
     override fun onCreate() {
         super.onCreate()
@@ -87,6 +106,7 @@ class WakeWordService : Service() {
 
         isRunning = true
         isMicPaused = false
+        acquireListenWakeLock()
         JarvisSessionManager.getInstance(applicationContext).syncWakeWordState()
         startWakeWordLoop()
         return START_STICKY
@@ -163,11 +183,46 @@ class WakeWordService : Service() {
                 var scoreIdx = 0
 
                 try {
+                    var zeroReadStreak = 0
+                    var zeroRmsStreak = 0
                     while (isActive && !isMicPaused) {
                         val read = recorder.read(chunk, 0, chunk.size)
+                        if (read < 0) {
+                            // Dead AudioRecord (e.g. phone call / Android Auto / audio HAL reset) -> recreate cleanly!
+                            Log.w(TAG, "AudioRecord.read error ($read) -> recreating AudioRecord")
+                            break
+                        }
+                        if (read == 0) {
+                            zeroReadStreak++
+                            if (zeroReadStreak >= 15) {
+                                Log.w(TAG, "AudioRecord returned 0 bytes 15x in a row -> recreating AudioRecord")
+                                break
+                            }
+                            delay(50)
+                            continue
+                        }
+                        zeroReadStreak = 0
+
                         if (read == chunk.size) {
                             chunksProcessed++
                             val rms = computeRmsInt16(chunk)
+
+                            // Android 14–16 silently zeros background AudioRecord when another app/call holds mic
+                            if (rms == 0f) {
+                                zeroRmsStreak++
+                                if (zeroRmsStreak == 15) {
+                                    JarvisSessionManager.getInstance(applicationContext)
+                                        .reportWakeMetrics(0f, 0f)
+                                }
+                                if (zeroRmsStreak >= 65) {
+                                    // ~5.2s pure digital zeros -> AudioRecord likely silenced/stale; re-open cleanly
+                                    Log.w(TAG, "AudioRecord silenced (pure zeros for >5s) -> recreating AudioRecord")
+                                    break
+                                }
+                                continue
+                            }
+                            zeroRmsStreak = 0
+
                             val score = engine?.processChunk(chunk) ?: 0f
 
                             if (chunksProcessed <= WARMUP_CHUNKS) {
@@ -214,6 +269,9 @@ class WakeWordService : Service() {
 
                 if (detected && isActive) {
                     onWakeWordDetected()
+                } else if (!isMicPaused && isActive) {
+                    // Brief backoff before recreating AudioRecord after an error/silenced state
+                    delay(450)
                 }
             }
         }
@@ -252,6 +310,7 @@ class WakeWordService : Service() {
         isRunning = false
         isMicPaused = false
         listenJob?.cancel()
+        releaseListenWakeLock()
         engine?.close()
         engine = null
         serviceScope.cancel()
@@ -381,18 +440,21 @@ class WakeWordService : Service() {
         }
 
         fun stop(context: Context) {
-            context.startService(Intent(context, WakeWordService::class.java).setAction(ACTION_STOP))
+            runCatching {
+                context.startService(Intent(context, WakeWordService::class.java).setAction(ACTION_STOP))
+            }
         }
 
         fun pauseMic(context: Context) {
+            // Direct in-process volatile flag: instant and immune to Android 16 background startService restrictions
             if (isRunning) {
-                context.startService(Intent(context, WakeWordService::class.java).setAction(ACTION_PAUSE_MIC))
+                isMicPaused = true
             }
         }
 
         fun resumeMic(context: Context) {
             if (isRunning) {
-                context.startService(Intent(context, WakeWordService::class.java).setAction(ACTION_RESUME_MIC))
+                isMicPaused = false
             }
         }
     }

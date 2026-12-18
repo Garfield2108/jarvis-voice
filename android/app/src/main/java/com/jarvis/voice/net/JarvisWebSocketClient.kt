@@ -28,14 +28,14 @@ class JarvisWebSocketClient(
     private val listener: JarvisSocketListener
 ) {
     private val localClient = OkHttpClient.Builder()
-        .pingInterval(20, TimeUnit.SECONDS)
-        .connectTimeout(2500, TimeUnit.MILLISECONDS)
+        .pingInterval(15, TimeUnit.SECONDS)
+        .connectTimeout(1500, TimeUnit.MILLISECONDS)
         .readTimeout(0, TimeUnit.MILLISECONDS)
         .build()
 
     private val externalClient = OkHttpClient.Builder()
-        .pingInterval(20, TimeUnit.SECONDS)
-        .connectTimeout(10, TimeUnit.SECONDS)
+        .pingInterval(15, TimeUnit.SECONDS)
+        .connectTimeout(8, TimeUnit.SECONDS)
         .readTimeout(0, TimeUnit.MILLISECONDS)
         .build()
 
@@ -46,6 +46,9 @@ class JarvisWebSocketClient(
     var isConnected: Boolean = false
         private set
 
+    @Volatile
+    private var preferExternalFirst: Boolean = false
+
     private val generation = AtomicInteger(0)
 
     fun connectWithFailover(localUrl: String, externalUrl: String, bearerToken: String) {
@@ -54,7 +57,20 @@ class JarvisWebSocketClient(
         val cleanLocal = normalizeWsUrl(localUrl)
         val cleanExternal = normalizeWsUrl(externalUrl)
 
+        val tryExternalFirst = preferExternalFirst && cleanExternal.isNotEmpty()
         when {
+            tryExternalFirst -> {
+                openSocket(
+                    client = externalClient,
+                    url = cleanExternal,
+                    routeLabel = "EXTERN",
+                    bearerToken = bearerToken,
+                    gen = gen,
+                    fallbackClient = localClient,
+                    fallbackUrl = cleanLocal.takeIf { it.isNotEmpty() && it != cleanExternal },
+                    fallbackLabel = "LOKAL"
+                )
+            }
             cleanLocal.isNotEmpty() -> {
                 openSocket(
                     client = localClient,
@@ -62,7 +78,9 @@ class JarvisWebSocketClient(
                     routeLabel = "LOKAL",
                     bearerToken = bearerToken,
                     gen = gen,
-                    fallbackUrl = cleanExternal.takeIf { it.isNotEmpty() && it != cleanLocal }
+                    fallbackClient = externalClient,
+                    fallbackUrl = cleanExternal.takeIf { it.isNotEmpty() && it != cleanLocal },
+                    fallbackLabel = "EXTERN"
                 )
             }
             cleanExternal.isNotEmpty() -> {
@@ -72,7 +90,9 @@ class JarvisWebSocketClient(
                     routeLabel = "EXTERN",
                     bearerToken = bearerToken,
                     gen = gen,
-                    fallbackUrl = null
+                    fallbackClient = null,
+                    fallbackUrl = null,
+                    fallbackLabel = null
                 )
             }
             else -> listener.onDisconnected("Keine Server-URL konfiguriert")
@@ -85,7 +105,9 @@ class JarvisWebSocketClient(
         routeLabel: String,
         bearerToken: String,
         gen: Int,
-        fallbackUrl: String?
+        fallbackClient: OkHttpClient?,
+        fallbackUrl: String?,
+        fallbackLabel: String?
     ) {
         val reqBuilder = Request.Builder().url(url)
         if (bearerToken.isNotBlank()) {
@@ -99,6 +121,7 @@ class JarvisWebSocketClient(
                     return
                 }
                 isConnected = true
+                preferExternalFirst = (routeLabel == "EXTERN")
                 listener.onConnected(routeLabel)
             }
 
@@ -126,15 +149,17 @@ class JarvisWebSocketClient(
             override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
                 if (generation.get() != gen) return
                 isConnected = false
-                if (!fallbackUrl.isNullOrBlank()) {
-                    Log.i(TAG, "Local route unreachable ($url), failing over to external WSS route")
+                if (!fallbackUrl.isNullOrBlank() && fallbackClient != null && fallbackLabel != null) {
+                    Log.i(TAG, "Route $routeLabel unreachable ($url), failing over to $fallbackLabel")
                     openSocket(
-                        client = externalClient,
+                        client = fallbackClient,
                         url = fallbackUrl,
-                        routeLabel = "EXTERN",
+                        routeLabel = fallbackLabel,
                         bearerToken = bearerToken,
                         gen = gen,
-                        fallbackUrl = null
+                        fallbackClient = null,
+                        fallbackUrl = null,
+                        fallbackLabel = null
                     )
                     return
                 }

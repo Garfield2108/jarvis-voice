@@ -1,6 +1,10 @@
 package com.jarvis.voice
 
 import android.content.Context
+import android.media.AudioManager
+import android.media.ToneGenerator
+import android.net.ConnectivityManager
+import android.net.Network
 import android.os.PowerManager
 import android.util.Log
 import com.jarvis.voice.audio.FallbackVoiceEngine
@@ -61,6 +65,7 @@ data class JarvisUiState(
     val wakeLastScore: Float = 0f,
     val wakePeakScore: Float = 0f,
     val wakeRms: Int = 0,
+    val batteryOptimizationIgnored: Boolean = true,
     val preferFallback: Boolean = false,
     val serverUrl: String = JarvisPrefs.DEFAULT_SERVER_URL,
     val externalUrl: String = JarvisPrefs.DEFAULT_EXTERNAL_URL,
@@ -89,6 +94,7 @@ class JarvisSessionManager private constructor(private val appContext: Context) 
             wakeWordEnabled = prefs.wakeWordEnabled && WakeWordService.isRunning,
             wakeModelsPresent = OpenWakeWordEngine.modelsPresent(appContext),
             wakeThreshold = prefs.wakeWordThreshold,
+            batteryOptimizationIgnored = checkBatteryOptimizationIgnored(appContext),
             preferFallback = prefs.preferFallbackMode
         )
     )
@@ -122,13 +128,39 @@ class JarvisSessionManager private constructor(private val appContext: Context) 
 
     @Volatile
     private var pendingAutoStartLive = false
+    @Volatile
+    private var liveStartRequestedAtMs = 0L
+    @Volatile
+    private var wakeTriggeredAtMs = 0L
+    private var reconnectAttempt = 0
     private var reconnectJob: Job? = null
     private var liveWakeLock: PowerManager.WakeLock? = null
 
+    private val networkCallback = object : ConnectivityManager.NetworkCallback() {
+        override fun onAvailable(network: Network) {
+            scope.launch {
+                if (!_ui.value.connected && prefs.bridgeToken.isNotBlank()) {
+                    Log.i(TAG, "Network available -> fast reconnect")
+                    reconnectAttempt = 0
+                    connect()
+                }
+            }
+        }
+    }
+
     init {
+        runCatching {
+            val cm = appContext.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
+            cm.registerDefaultNetworkCallback(networkCallback)
+        }
         if (prefs.bridgeToken.isNotBlank()) {
             connect()
         }
+    }
+
+    fun refreshBatteryOptimizationState() {
+        val ignored = checkBatteryOptimizationIgnored(appContext)
+        _ui.update { it.copy(batteryOptimizationIgnored = ignored) }
     }
 
     private fun acquireLiveWakeLock() {
@@ -242,6 +274,7 @@ class JarvisSessionManager private constructor(private val appContext: Context) 
         if (_ui.value.liveSessionActive) {
             return
         }
+        wakeTriggeredAtMs = System.currentTimeMillis()
         if (_ui.value.connected) {
             startVoiceSession()
         } else {
@@ -276,6 +309,7 @@ class JarvisSessionManager private constructor(private val appContext: Context) 
             return
         }
 
+        liveStartRequestedAtMs = System.currentTimeMillis()
         _ui.update {
             it.copy(
                 liveSessionActive = true,
@@ -342,6 +376,7 @@ class JarvisSessionManager private constructor(private val appContext: Context) 
     override fun onConnected(routeLabel: String) {
         reconnectJob?.cancel()
         reconnectJob = null
+        reconnectAttempt = 0
         _ui.update {
             it.copy(
                 connected = true,
@@ -358,6 +393,14 @@ class JarvisSessionManager private constructor(private val appContext: Context) 
     }
 
     override fun onDisconnected(reason: String) {
+        val wasConnectingLive = _ui.value.liveSessionActive &&
+            _ui.value.voiceState == "connecting" &&
+            (System.currentTimeMillis() - liveStartRequestedAtMs) < 8_000L
+        if (wasConnectingLive) {
+            // Half-open TCP socket died right when wake-word/tap sent start_live -> auto-resume immediately!
+            Log.w(TAG, "Socket dropped during start_live -> preserving pendingAutoStartLive for fast recovery")
+            pendingAutoStartLive = true
+        }
         releaseLiveWakeLock()
         audioEngine.stopCapture()
         _ui.update {
@@ -369,13 +412,26 @@ class JarvisSessionManager private constructor(private val appContext: Context) 
                 detail = "Offline: $reason (verbinde neu…)"
             )
         }
-        if (prefs.wakeWordEnabled && WakeWordService.isRunning) {
+        if (prefs.wakeWordEnabled && WakeWordService.isRunning && !pendingAutoStartLive) {
             WakeWordService.updateStatusNotification(appContext, "Hört auf „Hey Jarvis“ (verbinde neu…)", liveActive = false)
             WakeWordService.resumeMic(appContext)
         }
         if (prefs.bridgeToken.isNotBlank() && reconnectJob?.isActive != true) {
+            val delayMs = if (pendingAutoStartLive) {
+                300L
+            } else {
+                val backoff = when (reconnectAttempt) {
+                    0 -> 1_500L
+                    1 -> 3_000L
+                    2 -> 6_000L
+                    3 -> 10_000L
+                    else -> 15_000L
+                }
+                reconnectAttempt = (reconnectAttempt + 1).coerceAtMost(5)
+                backoff
+            }
             reconnectJob = scope.launch {
-                delay(4_000L)
+                delay(delayMs)
                 if (!_ui.value.connected) {
                     connect()
                 }
@@ -412,6 +468,21 @@ class JarvisSessionManager private constructor(private val appContext: Context) 
                 val model = json.optString("model", _ui.value.model)
                 val detail = json.optString("detail", "")
                 val stillLive = _ui.value.liveSessionActive && state !in setOf("idle", "fallback", "error")
+                if (stillLive && state == "listening" && wakeTriggeredAtMs > 0L) {
+                    val elapsed = System.currentTimeMillis() - wakeTriggeredAtMs
+                    wakeTriggeredAtMs = 0L
+                    if (elapsed > 1_200L) {
+                        // Wake-word had to wait for reconnect -> give subtle ready pip so Andy knows he can speak now
+                        scope.launch(Dispatchers.IO) {
+                            runCatching {
+                                val tone = ToneGenerator(AudioManager.STREAM_MUSIC, 65)
+                                tone.startTone(ToneGenerator.TONE_PROP_BEEP, 95)
+                                delay(120)
+                                tone.release()
+                            }
+                        }
+                    }
+                }
                 if (!stillLive && audioEngine.isCapturing) {
                     releaseLiveWakeLock()
                     audioEngine.stopCapture()
@@ -552,6 +623,13 @@ class JarvisSessionManager private constructor(private val appContext: Context) 
             return instance ?: synchronized(this) {
                 instance ?: JarvisSessionManager(context.applicationContext).also { instance = it }
             }
+        }
+
+        private fun checkBatteryOptimizationIgnored(context: Context): Boolean {
+            return runCatching {
+                val pm = context.getSystemService(Context.POWER_SERVICE) as PowerManager
+                pm.isIgnoringBatteryOptimizations(context.packageName)
+            }.getOrDefault(true)
         }
     }
 }

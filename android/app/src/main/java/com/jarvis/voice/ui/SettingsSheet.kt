@@ -11,6 +11,7 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Slider
 import androidx.compose.material3.SliderDefaults
@@ -36,6 +37,7 @@ import com.jarvis.voice.JarvisUiState
 fun SettingsSheet(
     state: JarvisUiState,
     onDismiss: () -> Unit,
+    onOpenBatterySettings: () -> Unit,
     onSave: (serverUrl: String, externalUrl: String, token: String, threshold: Float, preferFallback: Boolean) -> Unit
 ) {
     var serverUrl by remember { mutableStateOf(state.serverUrl) }
@@ -120,6 +122,21 @@ fun SettingsSheet(
                     )
                 }
                 Switch(checked = preferFallback, onCheckedChange = { preferFallback = it })
+            }
+
+            OutlinedButton(
+                onClick = onOpenBatterySettings,
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Text(
+                    text = if (state.batteryOptimizationIgnored) {
+                        "✅ Hintergrund-Akku: Uneingeschränkt"
+                    } else {
+                        "⚠️ Hintergrund-Akku optimieren → Uneingeschränkt setzen"
+                    },
+                    fontSize = 12.sp,
+                    color = if (state.batteryOptimizationIgnored) Color(0xFF10B981) else Color(0xFFF59E0B)
+                )
             }
 
             Button(
